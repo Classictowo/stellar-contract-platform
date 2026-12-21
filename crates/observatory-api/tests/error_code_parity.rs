@@ -1,8 +1,8 @@
-//! Keeps the API error catalog and both SDK code lists in sync.
+//! Keeps the API error catalog and all SDK code lists in sync.
 //!
-//! This test is offline and dependency-free: it reads the checked-in TypeScript
-//! source and Rust client source directly, so it does not need Node.js, a C
-//! compiler, or a running API server.
+//! This test is offline and dependency-free: it reads the checked-in SDK
+//! sources directly, so it does not need Node.js, Python, Go, or a running API
+//! server.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +16,16 @@ const TS_ERRORS_SOURCE: &str = include_str!(concat!(
 const RUST_CLIENT_SOURCE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../observatory-client/src/lib.rs"
+));
+
+const PYTHON_ERRORS_SOURCE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../sdks/python/src/observatory_client/errors.py"
+));
+
+const GO_CLIENT_SOURCE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../sdks/go/client.go"
 ));
 
 fn extract_quoted_strings(section: &str) -> Vec<String> {
@@ -64,6 +74,32 @@ fn block_after<'a>(source: &'a str, marker: &str) -> &'a str {
     panic!("block is not closed: {marker}");
 }
 
+fn block_after_opening_brace<'a>(source: &'a str, marker: &str) -> &'a str {
+    let start = source
+        .find(marker)
+        .map(|index| index + marker.len())
+        .unwrap_or_else(|| panic!("source marker not found: {marker}"));
+    let rest = &source[start..];
+    let open = rest
+        .find('{')
+        .unwrap_or_else(|| panic!("opening brace not found after: {marker}"));
+    let body = &rest[open + 1..];
+    let mut depth = 1usize;
+    for (index, character) in body.char_indices() {
+        match character {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &body[..index];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("block is not closed: {marker}");
+}
+
 fn parse_typescript_error_codes(source: &str) -> Vec<String> {
     let marker = "export const API_ERROR_CODES = [";
     let start = source
@@ -75,6 +111,48 @@ fn parse_typescript_error_codes(source: &str) -> Vec<String> {
         .find(']')
         .expect("TypeScript API_ERROR_CODES array is not closed");
     extract_quoted_strings(&rest[..end])
+}
+
+fn parse_python_error_codes(source: &str) -> Vec<String> {
+    let mut constants = BTreeMap::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = trimmed.split_once(" = ") else {
+            continue;
+        };
+        let name = name.trim();
+        let is_constant_name = !name.is_empty()
+            && name
+                .chars()
+                .all(|character| character.is_ascii_uppercase() || character == '_');
+        if is_constant_name && value.trim().starts_with('"') {
+            if let Some(wire) = extract_quoted_strings(value).first() {
+                constants.insert(name.to_string(), wire.clone());
+            }
+        }
+    }
+    let block = block_after_opening_brace(source, "KNOWN_ERROR_CODES = frozenset(");
+    let mut codes = Vec::new();
+    for token in
+        block.split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+    {
+        if token.is_empty() {
+            continue;
+        }
+        let wire = constants
+            .get(token)
+            .unwrap_or_else(|| panic!("Python error code constant not found: {token}"));
+        codes.push(wire.clone());
+    }
+    codes
+}
+
+fn parse_go_error_codes(source: &str) -> Vec<String> {
+    let block = block_after(source, "var ErrorCodes = []string{");
+    extract_quoted_strings(block)
 }
 
 fn parse_rust_enum_variants(source: &str) -> Vec<String> {
@@ -155,13 +233,23 @@ fn unique_set(label: &str, codes: &[String]) -> BTreeSet<String> {
 }
 
 #[test]
-fn error_catalog_matches_typescript_and_rust_sdk() {
+fn error_catalog_matches_all_sdk_code_lists() {
     let catalog = catalog_codes();
 
     let ts_codes = parse_typescript_error_codes(TS_ERRORS_SOURCE);
     let ts_set = unique_set("TypeScript API_ERROR_CODES", &ts_codes);
     compare_code_sets(&catalog, &ts_set)
         .unwrap_or_else(|drift| panic!("TypeScript SDK error codes drifted from catalog: {drift}"));
+
+    let python_codes = parse_python_error_codes(PYTHON_ERRORS_SOURCE);
+    let python_set = unique_set("Python KNOWN_ERROR_CODES", &python_codes);
+    compare_code_sets(&catalog, &python_set)
+        .unwrap_or_else(|drift| panic!("Python SDK error codes drifted from catalog: {drift}"));
+
+    let go_codes = parse_go_error_codes(GO_CLIENT_SOURCE);
+    let go_set = unique_set("Go ErrorCodes", &go_codes);
+    compare_code_sets(&catalog, &go_set)
+        .unwrap_or_else(|drift| panic!("Go SDK error codes drifted from catalog: {drift}"));
 
     let as_str = parse_rust_as_str(RUST_CLIENT_SOURCE);
     let as_str_set: BTreeSet<String> = as_str.values().cloned().collect();
@@ -237,4 +325,60 @@ fn drift_helper_detects_synthetic_sdk_gap() {
 
 fn set_of(codes: &[&str]) -> BTreeSet<String> {
     codes.iter().map(|code| (*code).to_string()).collect()
+}
+
+#[test]
+fn synthetic_catalog_code_is_reported_missing_for_each_sdk() {
+    let catalog = set_of(&["bad_request", "key_expired", "synthetic_new_code"]);
+    let sdks: Vec<(&str, BTreeSet<String>)> = vec![
+        (
+            "TypeScript",
+            unique_set(
+                "TypeScript",
+                &parse_typescript_error_codes(TS_ERRORS_SOURCE),
+            ),
+        ),
+        (
+            "Python",
+            unique_set("Python", &parse_python_error_codes(PYTHON_ERRORS_SOURCE)),
+        ),
+        (
+            "Go",
+            unique_set("Go", &parse_go_error_codes(GO_CLIENT_SOURCE)),
+        ),
+        (
+            "Rust",
+            parse_rust_as_str(RUST_CLIENT_SOURCE)
+                .values()
+                .cloned()
+                .collect(),
+        ),
+    ];
+    for (label, codes) in sdks {
+        let error = compare_code_sets(&catalog, &codes).unwrap_err();
+        assert!(
+            error.contains("missing") && error.contains("synthetic_new_code"),
+            "{label} did not report the synthetic gap: {error}"
+        );
+    }
+}
+
+#[test]
+fn parsers_detect_removed_codes_in_source_variants() {
+    let without = |source: &str, needle: &str| -> String {
+        source
+            .lines()
+            .filter(|line| !line.contains(needle))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let ts = without(TS_ERRORS_SOURCE, "\"key_expired\",");
+    assert!(!parse_typescript_error_codes(&ts).contains(&"key_expired".to_string()));
+
+    let go = without(GO_CLIENT_SOURCE, "\"key_expired\",");
+    assert!(!parse_go_error_codes(&go).contains(&"key_expired".to_string()));
+
+    let python = without(PYTHON_ERRORS_SOURCE, "KEY_EXPIRED,");
+    assert!(!parse_python_error_codes(&python).contains(&"key_expired".to_string()));
 }

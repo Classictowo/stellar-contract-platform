@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import json
+import secrets
 import socket
 import time
 import urllib.error
@@ -28,6 +29,7 @@ from .models import (
     ApiKeyCreated,
     ApiKeyRecord,
     ApiKeyRevoked,
+    ApiKeyRotated,
     AuditEvent,
     AuditReport,
     CompatibilityAssessment,
@@ -44,6 +46,7 @@ from .models import (
     Job,
     JobCancelled,
     Page,
+    Principal,
     Readiness,
     SpecResponse,
     UpdateWebhookRequest,
@@ -61,12 +64,17 @@ DEFAULT_BACKOFF_FACTOR = 0.5
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_WASM_BYTES = 64 * 1024 * 1024
 DEFAULT_USER_AGENT = "stellar-observatory-python/0.1.0"
+DEFAULT_MAX_DELAY_SECONDS = 60.0
 
 # Transient statuses/codes that are safe to retry. The API also publishes a
 # `retryable` flag in GET /api/v1/errors.
-_RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+DEFAULT_RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _RETRYABLE_CODES = frozenset({"rate_limited", "rpc", "internal", "io"})
-_MAX_BACKOFF_SECONDS = 60.0
+
+
+def generate_idempotency_key() -> str:
+    """Generate a random key suitable for the ``Idempotency-Key`` header."""
+    return secrets.token_hex(16)
 
 
 def _encode_wasm(wasm: bytes) -> str:
@@ -100,7 +108,7 @@ def _retry_after_seconds(value: Optional[str]) -> Optional[float]:
         return None
     if seconds < 0:
         return None
-    return min(seconds, _MAX_BACKOFF_SECONDS)
+    return seconds
 
 
 class ObservatoryClient:
@@ -110,9 +118,16 @@ class ObservatoryClient:
         base_url: API root, for example ``http://127.0.0.1:8080``.
         api_key: Optional API key sent as ``X-API-Key``.
         timeout: Per-request timeout in seconds (default 30).
-        max_retries: Retries for transient failures (default 2).
+        max_retries: Retries for transient failures (default 2). Only
+            idempotent requests (GET/HEAD and side-effect-free analysis calls)
+            are retried by default.
         backoff_factor: Base seconds for exponential backoff (default 0.5).
+        max_delay: Cap in seconds on any retry delay, including Retry-After.
         max_response_bytes: Maximum accepted response body size.
+        retryable_statuses: HTTP statuses that trigger a retry.
+        retry_non_idempotent: Allow retrying mutating requests without an
+            ``Idempotency-Key``. Defaults to false.
+        sleeper: Injectable delay function (default ``time.sleep``).
     """
 
     def __init__(
@@ -124,6 +139,10 @@ class ObservatoryClient:
         backoff_factor: float = DEFAULT_BACKOFF_FACTOR,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         user_agent: str = DEFAULT_USER_AGENT,
+        max_delay: float = DEFAULT_MAX_DELAY_SECONDS,
+        retryable_statuses: Optional[Any] = None,
+        retry_non_idempotent: bool = False,
+        sleeper: Optional[Callable[[float], None]] = None,
     ) -> None:
         if not isinstance(base_url, str) or not base_url.startswith(("http://", "https://")):
             raise ConfigError("base_url must start with http:// or https://")
@@ -133,15 +152,31 @@ class ObservatoryClient:
             raise ConfigError("max_retries must not be negative")
         if backoff_factor < 0:
             raise ConfigError("backoff_factor must not be negative")
+        if max_delay < 0:
+            raise ConfigError("max_delay must not be negative")
         if max_response_bytes <= 0:
             raise ConfigError("max_response_bytes must be greater than zero")
+        if sleeper is not None and not callable(sleeper):
+            raise ConfigError("sleeper must be callable")
+        if retryable_statuses is None:
+            statuses = DEFAULT_RETRYABLE_STATUSES
+        else:
+            statuses = frozenset(
+                int(status)
+                for status in retryable_statuses
+                if int(status) >= 400 and int(status) <= 599
+            )
         self.base_url = base_url.rstrip("/")
         self._api_key = api_key
         self.timeout = float(timeout)
         self.max_retries = int(max_retries)
         self.backoff_factor = float(backoff_factor)
+        self.max_delay = float(max_delay)
         self.max_response_bytes = int(max_response_bytes)
         self.user_agent = user_agent
+        self.retryable_statuses = statuses
+        self.retry_non_idempotent = bool(retry_non_idempotent)
+        self._sleeper = sleeper if sleeper is not None else time.sleep
 
     # Public probes ---------------------------------------------------------
 
@@ -177,6 +212,7 @@ class ObservatoryClient:
             "/api/v1/contracts/inspect",
             body={"wasm_base64": _encode_wasm(wasm), "security": bool(security)},
             parser=InspectResponse.from_dict,
+            idempotent=True,
         )
 
     def spec(self, wasm: bytes) -> SpecResponse:
@@ -186,6 +222,7 @@ class ObservatoryClient:
             "/api/v1/contracts/spec",
             body={"wasm_base64": _encode_wasm(wasm)},
             parser=SpecResponse.from_dict,
+            idempotent=True,
         )
 
     def diff(self, old_wasm: bytes, new_wasm: bytes) -> InterfaceDiff:
@@ -198,6 +235,7 @@ class ObservatoryClient:
                 "new_wasm_base64": _encode_wasm(new_wasm),
             },
             parser=InterfaceDiff.from_dict,
+            idempotent=True,
         )
 
     def compatibility(
@@ -216,6 +254,7 @@ class ObservatoryClient:
                 "policy": policy,
             },
             parser=CompatibilityAssessment.from_dict,
+            idempotent=True,
         )
 
     def fingerprint(self, wasm: bytes) -> FingerprintResponse:
@@ -225,6 +264,7 @@ class ObservatoryClient:
             "/api/v1/contracts/fingerprint",
             body={"wasm_base64": _encode_wasm(wasm)},
             parser=FingerprintResponse.from_dict,
+            idempotent=True,
         )
 
     def security(self, wasm: bytes) -> AuditReport:
@@ -234,6 +274,7 @@ class ObservatoryClient:
             "/api/v1/contracts/security",
             body={"wasm_base64": _encode_wasm(wasm)},
             parser=AuditReport.from_dict,
+            idempotent=True,
         )
 
     def events(
@@ -259,16 +300,25 @@ class ObservatoryClient:
             "/api/v1/contracts/events",
             body=body,
             parser=lambda data: [EventRecord.from_dict(item) for item in data],
+            idempotent=True,
         )
 
     # Jobs ------------------------------------------------------------------
 
     def create_job(
-        self, request: Union[CreateJobRequest, Dict[str, Any]]
+        self,
+        request: Union[CreateJobRequest, Dict[str, Any]],
+        idempotency_key: Optional[str] = None,
     ) -> Job:
         body = request.to_dict() if isinstance(request, CreateJobRequest) else request
         return self._request(
-            "job", "POST", "/api/v1/jobs", body=body, parser=Job.from_dict
+            "job",
+            "POST",
+            "/api/v1/jobs",
+            body=body,
+            parser=Job.from_dict,
+            idempotent=False,
+            idempotency_key=idempotency_key,
         )
 
     def list_jobs(
@@ -289,21 +339,35 @@ class ObservatoryClient:
             parser=Job.from_dict,
         )
 
-    def cancel_job(self, job_id: str) -> JobCancelled:
+    def cancel_job(
+        self, job_id: str, idempotency_key: Optional[str] = None
+    ) -> JobCancelled:
         return self._request(
             "job_cancelled",
             "POST",
             "/api/v1/jobs/cancel",
             body={"id": job_id},
             parser=JobCancelled.from_dict,
+            idempotent=False,
+            idempotency_key=idempotency_key,
         )
 
     # API keys --------------------------------------------------------------
 
-    def create_key(self, request: Union[CreateKeyRequest, Dict[str, Any]]) -> ApiKeyCreated:
+    def create_key(
+        self,
+        request: Union[CreateKeyRequest, Dict[str, Any]],
+        idempotency_key: Optional[str] = None,
+    ) -> ApiKeyCreated:
         body = request.to_dict() if isinstance(request, CreateKeyRequest) else request
         return self._request(
-            "api_key", "POST", "/api/v1/keys", body=body, parser=ApiKeyCreated.from_dict
+            "api_key",
+            "POST",
+            "/api/v1/keys",
+            body=body,
+            parser=ApiKeyCreated.from_dict,
+            idempotent=False,
+            idempotency_key=idempotency_key,
         )
 
     def list_keys(
@@ -316,19 +380,50 @@ class ObservatoryClient:
             parser=lambda data: Page.from_dict(data, ApiKeyRecord.from_dict),
         )
 
-    def revoke_key(self, key_id: str) -> ApiKeyRevoked:
+    def revoke_key(
+        self, key_id: str, idempotency_key: Optional[str] = None
+    ) -> ApiKeyRevoked:
         quoted = urllib.parse.quote(str(key_id), safe="")
         return self._request(
             "api_key_revoked",
             "DELETE",
             "/api/v1/keys/" + quoted,
             parser=ApiKeyRevoked.from_dict,
+            idempotent=False,
+            idempotency_key=idempotency_key,
+        )
+
+    def rotate_key(
+        self,
+        key_id: str,
+        grace_secs: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> ApiKeyRotated:
+        body: Dict[str, Any] = {}
+        if grace_secs is not None:
+            body["grace_secs"] = grace_secs
+        quoted = urllib.parse.quote(str(key_id), safe="")
+        return self._request(
+            "api_key",
+            "POST",
+            "/api/v1/keys/" + quoted + "/rotate",
+            body=body,
+            parser=ApiKeyRotated.from_dict,
+            idempotent=False,
+            idempotency_key=idempotency_key,
+        )
+
+    def me(self) -> Principal:
+        return self._request(
+            "principal", "GET", "/api/v1/me", parser=Principal.from_dict
         )
 
     # Webhooks --------------------------------------------------------------
 
     def create_webhook(
-        self, request: Union[CreateWebhookRequest, Dict[str, Any]]
+        self,
+        request: Union[CreateWebhookRequest, Dict[str, Any]],
+        idempotency_key: Optional[str] = None,
     ) -> WebhookCreated:
         body = (
             request.to_dict() if isinstance(request, CreateWebhookRequest) else request
@@ -339,6 +434,8 @@ class ObservatoryClient:
             "/api/v1/webhooks",
             body=body,
             parser=WebhookCreated.from_dict,
+            idempotent=False,
+            idempotency_key=idempotency_key,
         )
 
     def list_webhooks(
@@ -364,6 +461,7 @@ class ObservatoryClient:
         self,
         webhook_id: str,
         request: Union[UpdateWebhookRequest, Dict[str, Any]],
+        idempotency_key: Optional[str] = None,
     ) -> WebhookSubscription:
         body = (
             request.to_dict() if isinstance(request, UpdateWebhookRequest) else request
@@ -375,15 +473,21 @@ class ObservatoryClient:
             "/api/v1/webhooks/" + quoted,
             body=body,
             parser=WebhookSubscription.from_dict,
+            idempotent=False,
+            idempotency_key=idempotency_key,
         )
 
-    def delete_webhook(self, webhook_id: str) -> WebhookDeleted:
+    def delete_webhook(
+        self, webhook_id: str, idempotency_key: Optional[str] = None
+    ) -> WebhookDeleted:
         quoted = urllib.parse.quote(str(webhook_id), safe="")
         return self._request(
             "webhook_deleted",
             "DELETE",
             "/api/v1/webhooks/" + quoted,
             parser=WebhookDeleted.from_dict,
+            idempotent=False,
+            idempotency_key=idempotency_key,
         )
 
     # Audit -----------------------------------------------------------------
@@ -415,19 +519,36 @@ class ObservatoryClient:
         path: str,
         body: Optional[Dict[str, Any]] = None,
         parser: Optional[Callable[[Any], T]] = None,
+        idempotent: Optional[bool] = None,
+        idempotency_key: Optional[str] = None,
     ) -> T:
+        if idempotency_key is not None:
+            if not isinstance(idempotency_key, str):
+                raise ConfigError("idempotency_key must be a string")
+            encoded_key = idempotency_key.encode("utf-8")
+            if len(encoded_key) < 1 or len(encoded_key) > 255:
+                raise ConfigError("idempotency_key must be 1-255 bytes")
         payload = None
         if body is not None:
             payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
         url = self.base_url + path
-        attempts = self.max_retries + 1
+        safe_to_retry = method in ("GET", "HEAD") if idempotent is None else idempotent
+        may_retry = (
+            safe_to_retry
+            or idempotency_key is not None
+            or self.retry_non_idempotent
+        )
+        attempts = self.max_retries + 1 if may_retry else 1
         last_error: Optional[Exception] = None
 
         for attempt in range(attempts):
+            headers = self._headers(payload is not None)
+            if idempotency_key is not None:
+                headers["Idempotency-Key"] = idempotency_key
             request = urllib.request.Request(
                 url,
                 data=payload,
-                headers=self._headers(payload is not None),
+                headers=headers,
                 method=method,
             )
             try:
@@ -453,13 +574,15 @@ class ObservatoryClient:
                     )
                     if delay is None:
                         delay = self._backoff(attempt)
-                    time.sleep(delay)
+                    else:
+                        delay = min(delay, self.max_delay)
+                    self._sleeper(delay)
                     continue
                 raise api_error
             except (TimeoutError, socket.timeout) as error:
                 last_error = TimeoutError(self.timeout)
                 if attempt + 1 < attempts:
-                    time.sleep(self._backoff(attempt))
+                    self._sleeper(self._backoff(attempt))
                     continue
                 raise last_error from error
             except urllib.error.URLError as error:
@@ -469,7 +592,7 @@ class ObservatoryClient:
                 else:
                     last_error = TransportError(str(reason))
                 if attempt + 1 < attempts:
-                    time.sleep(self._backoff(attempt))
+                    self._sleeper(self._backoff(attempt))
                     continue
                 raise last_error from error
             except ResponseTooLarge:
@@ -477,7 +600,7 @@ class ObservatoryClient:
             except (ConnectionError, OSError) as error:
                 last_error = TransportError(str(error))
                 if attempt + 1 < attempts:
-                    time.sleep(self._backoff(attempt))
+                    self._sleeper(self._backoff(attempt))
                     continue
                 raise last_error from error
 
@@ -486,11 +609,10 @@ class ObservatoryClient:
         raise TransportError("request failed")  # pragma: no cover - loop always returns/raises
 
     def _backoff(self, attempt: int) -> float:
-        return min(self.backoff_factor * (2 ** attempt), _MAX_BACKOFF_SECONDS)
+        return min(self.backoff_factor * (2 ** attempt), self.max_delay)
 
-    @staticmethod
-    def _is_retryable(status: int, code: str) -> bool:
-        return status in _RETRYABLE_STATUSES or code in _RETRYABLE_CODES
+    def _is_retryable(self, status: int, code: str) -> bool:
+        return status in self.retryable_statuses or code in _RETRYABLE_CODES
 
     @staticmethod
     def _api_error(status: int, text: str, request_id: Optional[str]) -> ApiError:

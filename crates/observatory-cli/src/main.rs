@@ -1279,6 +1279,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                     },
                 },
                 route_limits: project.route_limits(),
+                key_limits: Default::default(),
                 cors: project.cors(),
                 webhook_store_path: project
                     .webhook_store_path()

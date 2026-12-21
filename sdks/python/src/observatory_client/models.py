@@ -715,6 +715,8 @@ class ApiKeyRecord:
     scopes: Optional[List[str]]
     label: str
     revoked: bool
+    last_used_at: Optional[int] = None
+    expires_at: Optional[int] = None
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ApiKeyRecord":
@@ -725,6 +727,8 @@ class ApiKeyRecord:
             scopes=None if scopes is None else [str(item) for item in scopes],
             label=_required(data, "label"),
             revoked=bool(_required(data, "revoked")),
+            last_used_at=_optional_int(data.get("last_used_at")),
+            expires_at=_optional_int(data.get("expires_at")),
         )
 
 
@@ -733,11 +737,14 @@ class CreateKeyRequest:
     role: str
     label: str
     scopes: Optional[List[str]] = None
+    expires_at: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         body: Dict[str, Any] = {"role": self.role, "label": self.label}
         if self.scopes is not None:
             body["scopes"] = list(self.scopes)
+        if self.expires_at is not None:
+            body["expires_at"] = self.expires_at
         return body
 
 
@@ -747,8 +754,10 @@ class ApiKeyCreated:
     role: str
     scopes: Optional[List[str]]
     label: str
-    plaintext: str
-    note: str
+    plaintext: str = field(repr=False)
+    note: str = ""
+    last_used_at: Optional[int] = None
+    expires_at: Optional[int] = None
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ApiKeyCreated":
@@ -760,6 +769,56 @@ class ApiKeyCreated:
             label=_required(data, "label"),
             plaintext=_required(data, "plaintext"),
             note=_required(data, "note"),
+            last_used_at=_optional_int(data.get("last_used_at")),
+            expires_at=_optional_int(data.get("expires_at")),
+        )
+
+
+@dataclass
+class ApiKeyRotated:
+    id: str
+    role: str
+    scopes: Optional[List[str]]
+    label: str
+    plaintext: str = field(repr=False)
+    replaces: str = ""
+    grace_secs: Optional[int] = None
+    note: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ApiKeyRotated":
+        scopes = data.get("scopes")
+        return cls(
+            id=_required(data, "id"),
+            role=_required(data, "role"),
+            scopes=None if scopes is None else [str(item) for item in scopes],
+            label=_required(data, "label"),
+            plaintext=_required(data, "plaintext"),
+            replaces=_required(data, "replaces"),
+            grace_secs=_optional_int(data.get("grace_secs")),
+            note=_required(data, "note"),
+        )
+
+
+@dataclass
+class Principal:
+    key_id: str
+    role: str
+    scopes: Optional[List[str]]
+    granted_permissions: List[str]
+    label: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Principal":
+        scopes = data.get("scopes")
+        return cls(
+            key_id=_required(data, "key_id"),
+            role=_required(data, "role"),
+            scopes=None if scopes is None else [str(item) for item in scopes],
+            granted_permissions=[
+                str(item) for item in data.get("granted_permissions", [])
+            ],
+            label=data.get("label"),
         )
 
 

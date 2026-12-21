@@ -2,10 +2,13 @@
 
 from .client import (
     DEFAULT_BACKOFF_FACTOR,
+    DEFAULT_MAX_DELAY_SECONDS,
     DEFAULT_MAX_RESPONSE_BYTES,
     DEFAULT_MAX_RETRIES,
+    DEFAULT_RETRYABLE_STATUSES,
     DEFAULT_TIMEOUT_SECONDS,
     ObservatoryClient,
+    generate_idempotency_key,
 )
 from .errors import (
     ApiError,
@@ -20,6 +23,7 @@ from .models import (
     ApiKeyCreated,
     ApiKeyRecord,
     ApiKeyRevoked,
+    ApiKeyRotated,
     AuditEvent,
     AuditReport,
     Change,
@@ -46,6 +50,7 @@ from .models import (
     JobCancelled,
     MemoryInfo,
     Page,
+    Principal,
     Readiness,
     SpecEnum,
     SpecEnumCase,
@@ -75,6 +80,7 @@ __all__ = [
     "ApiKeyCreated",
     "ApiKeyRecord",
     "ApiKeyRevoked",
+    "ApiKeyRotated",
     "AuditEvent",
     "AuditReport",
     "Change",
@@ -89,8 +95,10 @@ __all__ = [
     "CreateWebhookRequest",
     "CustomSectionInfo",
     "DEFAULT_BACKOFF_FACTOR",
+    "DEFAULT_MAX_DELAY_SECONDS",
     "DEFAULT_MAX_RESPONSE_BYTES",
     "DEFAULT_MAX_RETRIES",
+    "DEFAULT_RETRYABLE_STATUSES",
     "DEFAULT_TIMEOUT_SECONDS",
     "DecodeError",
     "DiffSummary",
@@ -109,6 +117,7 @@ __all__ = [
     "ObservatoryClient",
     "ObservatoryError",
     "Page",
+    "Principal",
     "Readiness",
     "ResponseTooLarge",
     "SpecEnum",
@@ -133,4 +142,5 @@ __all__ = [
     "WebhookDeleted",
     "WebhookSubscription",
     "__version__",
+    "generate_idempotency_key",
 ]

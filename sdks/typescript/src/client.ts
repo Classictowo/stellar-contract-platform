@@ -13,6 +13,8 @@ import {
   ConfigError,
   DecodeError,
   ObservatoryError,
+  RequestTooLargeError,
+  ResponseTooLargeError,
   TimeoutError,
   TransportError,
   type ApiErrorCode,
@@ -41,9 +43,11 @@ import type {
   Page,
   PageQuery,
   Permission,
+  Principal,
   Readiness,
   Report,
   Role,
+  RotatedApiKey,
   SpecResponse,
   SpecSummary,
   UpdateWebhookRequest,
@@ -65,6 +69,12 @@ export const DEFAULT_RETRY_MAX_AFTER_MS = 30_000;
 
 /** Upper bound on configured retry attempts, including the first. */
 export const MAX_RETRY_ATTEMPTS = 10;
+
+/** Default cap on a response body in bytes (8 MiB). */
+export const DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+
+/** Maximum WASM artifact accepted before base64 encoding (64 MiB). */
+export const MAX_WASM_BYTES = 64 * 1024 * 1024;
 
 /** Compatibility policy accepted by the compatibility endpoint. */
 export type Policy = "strict" | "lenient" | "additive";
@@ -93,6 +103,8 @@ export interface ClientOptions {
   fetch?: typeof fetch;
   /** Default retry policy; defaults to a single attempt. */
   retry?: boolean | RetryOptions;
+  /** Maximum accepted response body in bytes; defaults to 8 MiB. */
+  maxResponseBytes?: number;
 }
 
 export interface RequestOptions {
@@ -129,6 +141,7 @@ export class ObservatoryClient {
   readonly #timeoutMs: number;
   readonly #fetch: typeof fetch;
   readonly #retry: NormalizedRetryOptions | undefined;
+  readonly #maxResponseBytes: number;
 
   constructor(options: ClientOptions) {
     const baseUrl = options.baseUrl.replace(/\/+$/, "");
@@ -139,10 +152,20 @@ export class ObservatoryClient {
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
       throw new ConfigError("timeoutMs must be greater than zero");
     }
+    const maxResponseBytes =
+      options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+    if (
+      !Number.isFinite(maxResponseBytes) ||
+      maxResponseBytes <= 0 ||
+      !Number.isInteger(maxResponseBytes)
+    ) {
+      throw new ConfigError("maxResponseBytes must be a positive integer");
+    }
     this.#retry = resolveRetryOptions(options.retry);
     this.#baseUrl = baseUrl;
     this.#apiKey = options.apiKey;
     this.#timeoutMs = timeoutMs;
+    this.#maxResponseBytes = maxResponseBytes;
     this.#fetch = options.fetch ?? fetch;
   }
 
@@ -169,7 +192,7 @@ export class ObservatoryClient {
     return this.#request("version", "GET", "/api/v1/version", undefined, options);
   }
 
-  inspect(
+  async inspect(
     wasm: Uint8Array,
     security = false,
     options?: RequestOptions,
@@ -183,7 +206,10 @@ export class ObservatoryClient {
     );
   }
 
-  spec(wasm: Uint8Array, options?: RequestOptions): Promise<SpecResponse> {
+  async spec(
+    wasm: Uint8Array,
+    options?: RequestOptions,
+  ): Promise<SpecResponse> {
     return this.#request(
       "spec",
       "POST",
@@ -193,7 +219,7 @@ export class ObservatoryClient {
     );
   }
 
-  diff(
+  async diff(
     oldWasm: Uint8Array,
     newWasm: Uint8Array,
     options?: RequestOptions,
@@ -210,7 +236,7 @@ export class ObservatoryClient {
     );
   }
 
-  compatibility(
+  async compatibility(
     oldWasm: Uint8Array,
     newWasm: Uint8Array,
     policy: Policy = "strict",
@@ -229,7 +255,7 @@ export class ObservatoryClient {
     );
   }
 
-  fingerprint(
+  async fingerprint(
     wasm: Uint8Array,
     options?: RequestOptions,
   ): Promise<FingerprintResponse> {
@@ -242,7 +268,10 @@ export class ObservatoryClient {
     );
   }
 
-  security(wasm: Uint8Array, options?: RequestOptions): Promise<AuditReport> {
+  async security(
+    wasm: Uint8Array,
+    options?: RequestOptions,
+  ): Promise<AuditReport> {
     return this.#request(
       "security",
       "POST",
@@ -334,6 +363,31 @@ export class ObservatoryClient {
       "api_key_revoked",
       "DELETE",
       `/api/v1/keys/${encodeURIComponent(id)}`,
+      undefined,
+      options,
+    );
+  }
+
+  rotateKey(
+    id: string,
+    graceSecs?: number,
+    options?: RequestOptions,
+  ): Promise<RotatedApiKey> {
+    const body = graceSecs === undefined ? {} : { grace_secs: graceSecs };
+    return this.#request(
+      "api_key",
+      "POST",
+      `/api/v1/keys/${encodeURIComponent(id)}/rotate`,
+      body,
+      options,
+    );
+  }
+
+  me(options?: RequestOptions): Promise<Principal> {
+    return this.#request(
+      "principal",
+      "GET",
+      "/api/v1/me",
       undefined,
       options,
     );
@@ -532,9 +586,12 @@ export class ObservatoryClient {
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
       });
-      const text = await response.text();
+      const text = await readBoundedText(response, this.#maxResponseBytes);
       return { response, text };
     } catch (error) {
+      if (error instanceof ObservatoryError) {
+        throw error;
+      }
       if (callerSignal?.aborted) {
         throw new AbortError();
       }
@@ -755,7 +812,56 @@ function apiError(status: number, text: string): ObservatoryError {
   );
 }
 
+async function readBoundedText(
+  response: Response,
+  limit: number,
+): Promise<string> {
+  const declared = response.headers?.get?.("content-length");
+  if (declared !== null && declared !== undefined) {
+    const trimmed = declared.trim();
+    if (/^\d+$/.test(trimmed) && Number(trimmed) > limit) {
+      await response.body?.cancel().catch(() => {});
+      throw new ResponseTooLargeError(limit);
+    }
+  }
+  const body = response.body;
+  if (body === null || body === undefined) {
+    const text = await response.text();
+    if (new TextEncoder().encode(text).length > limit) {
+      throw new ResponseTooLargeError(limit);
+    }
+    return text;
+  }
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value !== undefined) {
+        total += value.byteLength;
+        if (total > limit) {
+          await reader.cancel().catch(() => {});
+          throw new ResponseTooLargeError(limit);
+        }
+        text += decoder.decode(value, { stream: true });
+      }
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 function toBase64(bytes: Uint8Array): string {
+  if (bytes.length > MAX_WASM_BYTES) {
+    throw new RequestTooLargeError(bytes.length, MAX_WASM_BYTES);
+  }
   let binary = "";
   for (let offset = 0; offset < bytes.length; offset += 0x8000) {
     binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
@@ -767,6 +873,8 @@ export type {
   ApiKeyCreated,
   ApiKeyRecord,
   ApiKeyRevoked,
+  RotatedApiKey,
+  Principal,
   AuditEvent,
   AuditReport,
   CompatibilityAssessment,
@@ -804,6 +912,8 @@ export {
   ConfigError,
   DecodeError,
   ObservatoryError,
+  RequestTooLargeError,
+  ResponseTooLargeError,
   TimeoutError,
   TransportError,
 };
