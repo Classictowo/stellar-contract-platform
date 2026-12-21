@@ -147,6 +147,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Diff: documentation-only changes to events, structs, unions, enums, and error
+  enums are now reported as informational instead of breaking or being dropped,
+  and event renderings include prefix topics and data format. See
+  `docs/interface-diff.md` (#341).
 - CLI: `verify artifact` and `verify interface` honour `ci.fail_on`, a
   comma-separated list of the verification statuses that fail the build. The
   default stays `MISMATCH,INSUFFICIENT_DATA,ERROR`; omitting a status makes it

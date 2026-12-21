@@ -27,6 +27,7 @@ Events: `event_added`, `event_removed`, `event_changed`, `event_renamed`.
 | Event removed | breaking |
 | Event renamed (identical shape) | breaking |
 | Event definition changed | breaking |
+| Event documentation only | informational |
 
 ## Determinism
 
@@ -37,7 +38,9 @@ the same inputs yields byte-identical output.
 
 Human mode prints one line per change with a marker (`!` breaking, `+`
 non-breaking, `~` informational). JSON mode emits the full `InterfaceDiff`,
-including `old`/`new` renderings for signature and type changes.
+including `old`/`new` renderings for signature, type, and event changes. Event
+renderings include prefix topics, parameters, and data format so changes to any
+of those fields are visible.
 
 `diff --markdown` renders a deterministic Markdown report grouped by severity,
 suitable for pull requests and reports. Identical inputs produce identical

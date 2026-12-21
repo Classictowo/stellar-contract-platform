@@ -142,6 +142,24 @@ pub fn spec_event(
     prefix_topics: &[&str],
     params: &[(&str, ScSpecTypeDef, ScSpecEventParamLocationV0)],
 ) -> ScSpecEntry {
+    spec_event_with_doc(
+        name,
+        "",
+        prefix_topics,
+        params,
+        ScSpecEventDataFormat::SingleValue,
+    )
+}
+
+/// A `ScSpecEntry::EventV0` with an explicit doc and data format.
+#[must_use]
+pub fn spec_event_with_doc(
+    name: &str,
+    doc: &str,
+    prefix_topics: &[&str],
+    params: &[(&str, ScSpecTypeDef, ScSpecEventParamLocationV0)],
+    data_format: ScSpecEventDataFormat,
+) -> ScSpecEntry {
     let params = params
         .iter()
         .map(|(name, ty, location)| ScSpecEventParamV0 {
@@ -152,12 +170,12 @@ pub fn spec_event(
         })
         .collect();
     ScSpecEntry::EventV0(ScSpecEventV0 {
-        doc: Default::default(),
+        doc: sm::<1024>(doc),
         lib: Default::default(),
         name: sym(name),
         prefix_topics: vecm(prefix_topics.iter().map(|t| sym(t)).collect()),
         params: vecm(params),
-        data_format: ScSpecEventDataFormat::SingleValue,
+        data_format,
     })
 }
 
