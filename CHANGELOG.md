@@ -147,6 +147,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- WASM: `inspect` now caps retained memories at `MAX_MEMORIES` (4096) and sets
+  `truncated` when a module declares more, keeping inspection reports bounded
+  under the multi-memory proposal. See `docs/contract-inspection.md` (#338).
 - Diff: documentation-only changes to events, structs, unions, enums, and error
   enums are now reported as informational instead of breaking or being dropped,
   and event renderings include prefix topics and data format. See

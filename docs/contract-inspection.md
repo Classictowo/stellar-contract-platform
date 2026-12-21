@@ -32,9 +32,10 @@
 
 - Inspection never executes the module.
 - Input is bounded to 64 MiB (`MAX_WASM_BYTES`).
-- Import/export/custom-section, table, data, and element lists are bounded;
-  `truncated` reports clipping. Counts are still read from section headers, so
-  they stay exact when a summary list is clipped.
+- Import/export/custom-section, table, data, element, and memory lists are
+  bounded. Memories are capped at `MAX_MEMORIES` (4096); `truncated` reports
+  clipping. Counts are still read from section headers, so they stay exact when
+  a summary list is clipped.
 - Malformed input returns a structured error (`wasm error`).
 - The `producers` section is decoded into bounded lists (at most
   `MAX_PRODUCER_ENTRIES` entries across all categories); its absence is not an

@@ -14,7 +14,7 @@ use std::path::Path;
 use observatory_core::hash::sha256_hex;
 use observatory_core::limits::{
     MAX_CUSTOM_SECTIONS, MAX_DATA_SEGMENTS, MAX_ELEMENT_SEGMENTS, MAX_EXPORTS, MAX_IMPORTS,
-    MAX_TABLES, MAX_WASM_BYTES,
+    MAX_MEMORIES, MAX_TABLES, MAX_WASM_BYTES,
 };
 use observatory_core::{ObservatoryError, Result};
 use serde::{Deserialize, Serialize};
@@ -191,7 +191,11 @@ pub struct WasmReport {
     pub has_contract_spec: bool,
     /// Size of the `contractspecv0` section payload, if present.
     pub contract_spec_bytes: Option<usize>,
-    /// Whether import/export/custom-section lists were truncated by limits.
+    /// Whether any bounded report list was truncated by a limit.
+    ///
+    /// This covers tables, data and element segments, memories, imports,
+    /// exports, custom sections, and `producers` entries. Counts read from
+    /// section headers remain exact when a retained list is clipped.
     pub truncated: bool,
 }
 
@@ -345,6 +349,10 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
                 for memory in reader {
                     let memory =
                         memory.map_err(|error| ObservatoryError::wasm(error.to_string()))?;
+                    if report.memories.len() >= MAX_MEMORIES {
+                        report.truncated = true;
+                        continue;
+                    }
                     report.memories.push(MemoryInfo {
                         initial_pages: memory.initial,
                         maximum_pages: memory.maximum,
@@ -574,6 +582,34 @@ mod tests {
         minimal_module, module_with_custom_section, module_with_producers, CONTRACT_SPEC_SECTION,
     };
 
+    fn encode_uleb(mut value: usize, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn module_with_memories(count: usize) -> Vec<u8> {
+        let mut payload = Vec::new();
+        encode_uleb(count, &mut payload);
+        for _ in 0..count {
+            // Memory type: no maximum, initial size of zero pages.
+            payload.extend_from_slice(&[0x00, 0x00]);
+        }
+        let mut module = vec![0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
+        module.push(0x05); // Memory section id.
+        encode_uleb(payload.len(), &mut module);
+        module.extend_from_slice(&payload);
+        module
+    }
+
     #[test]
     fn inspects_minimal_module() {
         let report = inspect(&minimal_module()).unwrap();
@@ -678,6 +714,22 @@ mod tests {
         assert_eq!(report.memories[0].maximum_pages, Some(2));
         assert!(!report.memories[0].memory64);
         assert!(report.code_section_bytes > 0);
+    }
+
+    #[test]
+    fn bounds_retained_memories_and_marks_truncated() {
+        let module = module_with_memories(MAX_MEMORIES + 1);
+        let report = inspect(&module).unwrap();
+        assert_eq!(report.memories.len(), MAX_MEMORIES);
+        assert!(report.truncated);
+    }
+
+    #[test]
+    fn exactly_the_memory_limit_is_not_truncated() {
+        let module = module_with_memories(MAX_MEMORIES);
+        let report = inspect(&module).unwrap();
+        assert_eq!(report.memories.len(), MAX_MEMORIES);
+        assert!(!report.truncated);
     }
 
     #[test]
