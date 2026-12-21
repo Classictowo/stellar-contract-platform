@@ -3,34 +3,50 @@ description: Inspect, diff, or assess compatibility of Soroban contract artifact
 
 inputs:
   command:
-    description: "Operation to run: inspect, diff, or compat."
+    description: "Operation to run: inspect, diff, compat, or verify."
     required: false
     default: inspect
   wasm:
-    description: Path to the artifact to inspect, or the updated artifact for diff/compat.
+    description: Path to the artifact to inspect, or the updated artifact for diff/compat/verify.
     required: true
   baseline:
     description: Baseline artifact path. Required for diff and compat.
     required: false
     default: ""
   report:
-    description: Path for the JSON report. The parent directory must exist.
+    description: Path for the JSON report. The parent directory must exist. Left empty in outputs and not written when format is sarif.
     required: false
     default: observatory-report.json
+  format:
+    description: "Output format for inspect: json (default) or sarif (requires security: true). Other commands support json only."
+    required: false
+    default: json
+  sarif:
+    description: Path for the SARIF report when command is inspect and format is sarif.
+    required: false
+    default: observatory-report.sarif
   security:
-    description: Run the bounded interface/artifact heuristics during inspect.
+    description: Run the bounded interface/artifact heuristics during inspect. Required for format sarif.
     required: false
     default: "false"
+  version:
+    description: Release tag to download when path is empty and install is release.
+    required: false
+    default: "v0.1.0"
+  install:
+    description: "Install method when path is empty: release (download the pinned, checksum-verified binary) or git (cargo install from ref)."
+    required: false
+    default: release
   repository:
-    description: Repository to install the CLI from when path is empty.
+    description: Repository to download the release from, or to install from with install git, when path is empty.
     required: false
     default: Tech-Cred/stellar-contract-platform
   ref:
-    description: Git ref, tag, or commit to install from when path is empty.
+    description: Git ref, tag, or commit to install from when install is git.
     required: false
     default: main
   path:
-    description: Local path to the observatory-cli crate. Skips the git install when set.
+    description: Local path to the observatory-cli crate. Takes precedence over install and version.
     required: false
     default: ""
   policy-file:
@@ -41,35 +57,189 @@ inputs:
     description: "Compatibility failure threshold for compat: strict, lenient, or additive (forwarded as --policy). Empty keeps the project/default policy; cannot be combined with policy-file."
     required: false
     default: ""
+  contract:
+    description: Deployed contract id (C... StrKey) for verify.
+    required: false
+    default: ""
+  rpc-fixture:
+    description: Offline JSON RPC fixture for verify. Required for verify; live RPC is not supported by the action yet.
+    required: false
+    default: ""
+  network:
+    description: Network label for verify (for example testnet). Optional; the CLI default applies when empty.
+    required: false
+    default: ""
 
 outputs:
   exit-code:
     description: The CLI process exit code.
     value: ${{ steps.run.outputs.exit-code }}
   report:
-    description: Path to the JSON report that was written.
+    description: Path to the JSON report that was written. Empty when format is sarif.
     value: ${{ steps.run.outputs.report }}
+  sarif:
+    description: Path to the SARIF report that was written. Empty unless command is inspect and format is sarif.
+    value: ${{ steps.run.outputs.sarif }}
 
 runs:
   using: composite
   steps:
-    - name: Install CLI
+    - name: Install CLI (Unix)
+      if: runner.os != 'Windows'
       shell: bash
       env:
         INPUT_PATH: ${{ inputs.path }}
         INPUT_REPOSITORY: ${{ inputs.repository }}
         INPUT_REF: ${{ inputs.ref }}
+        INPUT_INSTALL: ${{ inputs.install }}
+        INPUT_VERSION: ${{ inputs.version }}
+        RUNNER_OS: ${{ runner.os }}
+        RUNNER_ARCH: ${{ runner.arch }}
+        RUNNER_TEMP: ${{ runner.temp }}
       run: |
         set -euo pipefail
-        if command -v stellar-contract-platform >/dev/null 2>&1; then
+        if command -v stellar-contract-platform >/dev/null 2>&1 && { [ -n "$INPUT_PATH" ] || [ "${INPUT_INSTALL:-release}" = "git" ]; }; then
           echo "stellar-contract-platform is already installed"
           exit 0
         fi
         if [ -n "$INPUT_PATH" ]; then
           cargo install --path "$INPUT_PATH" --locked --force observatory-cli
-        else
-          cargo install --git "$INPUT_REPOSITORY" --rev "$INPUT_REF" --locked --force observatory-cli
+          exit 0
         fi
+        install_method="${INPUT_INSTALL:-release}"
+        if [ "$install_method" = "git" ]; then
+          cargo install --git "$INPUT_REPOSITORY" --rev "$INPUT_REF" --locked --force observatory-cli
+          exit 0
+        fi
+        if [ "$install_method" != "release" ]; then
+          echo "::error::install must be release or git, got '$install_method'" >&2
+          exit 1
+        fi
+        version="${INPUT_VERSION:-v0.1.0}"
+        if ! printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*$'; then
+          echo "::error::version must be a release tag like v0.1.0, got '$version'" >&2
+          exit 1
+        fi
+        case "$RUNNER_OS/$RUNNER_ARCH" in
+          Linux/X64)
+            target="x86_64-unknown-linux-gnu"
+            ext="tar.gz"
+            ;;
+          macOS/ARM64)
+            target="aarch64-apple-darwin"
+            ext="tar.gz"
+            ;;
+          *)
+            echo "::error::no prebuilt release asset for $RUNNER_OS/$RUNNER_ARCH; use install: git or path:" >&2
+            exit 1
+            ;;
+        esac
+        if ! printf '%s' "$INPUT_REPOSITORY" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
+          echo "::error::repository must be an owner/name pair, got '$INPUT_REPOSITORY'" >&2
+          exit 1
+        fi
+        name="stellar-contract-platform-${version}-${target}"
+        asset="${name}.${ext}"
+        workdir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/observatory-cli/${version}/${target}"
+        rm -rf "$workdir"
+        mkdir -p "$workdir"
+        url="https://github.com/${INPUT_REPOSITORY}/releases/download/${version}"
+        curl -fsSL --retry 3 -o "$workdir/$asset" "$url/$asset"
+        curl -fsSL --retry 3 -o "$workdir/$asset.sha256" "$url/$asset.sha256"
+        if [ ! -s "$workdir/$asset.sha256" ]; then
+          echo "::error::release checksum file $asset.sha256 is empty" >&2
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          (cd "$workdir" && sha256sum -c "$asset.sha256")
+        else
+          (cd "$workdir" && shasum -a 256 -c "$asset.sha256")
+        fi
+        tar -xzf "$workdir/$asset" -C "$workdir"
+        bindir="$workdir/$name"
+        if [ ! -x "$bindir/stellar-contract-platform" ]; then
+          echo "::error::release archive $asset did not contain stellar-contract-platform" >&2
+          exit 1
+        fi
+        echo "$bindir" >> "$GITHUB_PATH"
+        export PATH="$bindir:$PATH"
+
+    - name: Install CLI (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_REPOSITORY: ${{ inputs.repository }}
+        INPUT_REF: ${{ inputs.ref }}
+        INPUT_INSTALL: ${{ inputs.install }}
+        INPUT_VERSION: ${{ inputs.version }}
+        RUNNER_OS: ${{ runner.os }}
+        RUNNER_ARCH: ${{ runner.arch }}
+        RUNNER_TEMP: ${{ runner.temp }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $method = if ($env:INPUT_INSTALL) { $env:INPUT_INSTALL } else { 'release' }
+        if ((Get-Command stellar-contract-platform -ErrorAction SilentlyContinue) -and ($env:INPUT_PATH -or $method -eq 'git')) {
+          Write-Host 'stellar-contract-platform is already installed'
+          exit 0
+        }
+        if ($env:INPUT_PATH) {
+          cargo install --path $env:INPUT_PATH --locked --force observatory-cli
+          exit $LASTEXITCODE
+        }
+        if ($method -eq 'git') {
+          cargo install --git $env:INPUT_REPOSITORY --rev $env:INPUT_REF --locked --force observatory-cli
+          exit $LASTEXITCODE
+        }
+        if ($method -ne 'release') {
+          Write-Host "::error::install must be release or git, got '$method'"
+          exit 1
+        }
+        $version = if ($env:INPUT_VERSION) { $env:INPUT_VERSION } else { 'v0.1.0' }
+        if ($version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*$') {
+          Write-Host "::error::version must be a release tag like v0.1.0, got '$version'"
+          exit 1
+        }
+        if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
+          Write-Host "::error::no prebuilt release asset for $($env:RUNNER_OS)/$($env:RUNNER_ARCH); use install: git or path:"
+          exit 1
+        }
+        if ($env:INPUT_REPOSITORY -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') {
+          Write-Host "::error::repository must be an owner/name pair, got '$($env:INPUT_REPOSITORY)'"
+          exit 1
+        }
+        $target = 'x86_64-pc-windows-msvc'
+        $ext = 'zip'
+        $name = "stellar-contract-platform-$version-$target"
+        $asset = "$name.$ext"
+        $base = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+        $workdir = Join-Path $base "observatory-cli/$version/$target"
+        if (Test-Path $workdir) { Remove-Item -Recurse -Force $workdir }
+        New-Item -ItemType Directory -Force -Path $workdir | Out-Null
+        $url = "https://github.com/$($env:INPUT_REPOSITORY)/releases/download/$version"
+        $archive = Join-Path $workdir $asset
+        $shaFile = Join-Path $workdir "$asset.sha256"
+        Invoke-WebRequest -UseBasicParsing -Uri "$url/$asset" -OutFile $archive
+        Invoke-WebRequest -UseBasicParsing -Uri "$url/$asset.sha256" -OutFile $shaFile
+        $shaText = Get-Content -Raw $shaFile
+        $expected = if ($shaText) { ($shaText.Trim() -split '\s+')[0].ToLowerInvariant() } else { '' }
+        if ($expected -notmatch '^[0-9a-f]{64}$') {
+          Write-Host "::error::release checksum file $asset.sha256 is malformed"
+          exit 1
+        }
+        $actual = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $expected) {
+          Write-Host "::error::checksum mismatch for $asset"
+          exit 1
+        }
+        Expand-Archive -Path $archive -DestinationPath $workdir -Force
+        $bindir = Join-Path $workdir $name
+        if (-not (Test-Path (Join-Path $bindir 'stellar-contract-platform.exe'))) {
+          Write-Host "::error::release archive $asset did not contain stellar-contract-platform.exe"
+          exit 1
+        }
+        $bindir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        $env:PATH = "$bindir;$env:PATH"
 
     - name: Run Observatory
       id: run
@@ -79,12 +249,21 @@ runs:
         INPUT_WASM: ${{ inputs.wasm }}
         INPUT_BASELINE: ${{ inputs.baseline }}
         INPUT_REPORT: ${{ inputs.report }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_SARIF: ${{ inputs.sarif }}
         INPUT_SECURITY: ${{ inputs.security }}
         INPUT_POLICY_FILE: ${{ inputs['policy-file'] }}
         INPUT_FAILURE_THRESHOLD: ${{ inputs['failure-threshold'] }}
+        INPUT_CONTRACT: ${{ inputs.contract }}
+        INPUT_RPC_FIXTURE: ${{ inputs['rpc-fixture'] }}
+        INPUT_NETWORK: ${{ inputs.network }}
       run: |
         set -uo pipefail
         report="${INPUT_REPORT:-observatory-report.json}"
+        sarif="${INPUT_SARIF:-observatory-report.sarif}"
+        format="${INPUT_FORMAT:-json}"
+        output_path="$report"
+        sarif_output=""
         POLICY_PATH=""
         resolve_policy_file() {
           local raw="$1"
@@ -146,12 +325,36 @@ runs:
               publish_summary 2 ""
               exit 2
             fi
-            args=(inspect "$INPUT_WASM" --json)
-            if [ "$INPUT_SECURITY" = "true" ]; then
-              args+=(--security)
-            fi
+            case "$format" in
+              json)
+                args=(inspect "$INPUT_WASM" --json)
+                if [ "$INPUT_SECURITY" = "true" ]; then
+                  args+=(--security)
+                fi
+                ;;
+              sarif)
+                if [ "$INPUT_SECURITY" != "true" ]; then
+                  echo "::error::format sarif requires security: true for inspect" >&2
+                  publish_summary 2 ""
+                  exit 2
+                fi
+                args=(inspect "$INPUT_WASM" --security --format sarif)
+                output_path="$sarif"
+                sarif_output="$sarif"
+                ;;
+              *)
+                echo "::error::format must be json or sarif, got '$format'" >&2
+                publish_summary 2 ""
+                exit 2
+                ;;
+            esac
             ;;
           diff)
+            if [ "$format" != "json" ]; then
+              echo "::error::format sarif is only supported for inspect with security: true" >&2
+              publish_summary 2 ""
+              exit 2
+            fi
             if [ -n "$INPUT_POLICY_FILE" ] || [ -n "$INPUT_FAILURE_THRESHOLD" ]; then
               echo "::error::policy-file and failure-threshold are only supported for compat" >&2
               publish_summary 2 ""
@@ -165,6 +368,11 @@ runs:
             args=(diff "$INPUT_BASELINE" "$INPUT_WASM" --json)
             ;;
           compat)
+            if [ "$format" != "json" ]; then
+              echo "::error::format sarif is only supported for inspect with security: true" >&2
+              publish_summary 2 ""
+              exit 2
+            fi
             if [ -z "$INPUT_BASELINE" ]; then
               echo "::error::baseline is required for compat"
               publish_summary 2 ""
@@ -195,19 +403,67 @@ runs:
               args+=(--policy "$INPUT_FAILURE_THRESHOLD")
             fi
             ;;
+          verify)
+            if [ "$format" != "json" ]; then
+              echo "::error::format sarif is only supported for inspect with security: true" >&2
+              publish_summary 2 ""
+              exit 2
+            fi
+            if [ -n "$INPUT_POLICY_FILE" ] || [ -n "$INPUT_FAILURE_THRESHOLD" ]; then
+              echo "::error::policy-file and failure-threshold are only supported for compat" >&2
+              publish_summary 2 ""
+              exit 2
+            fi
+            if [ -z "$INPUT_CONTRACT" ]; then
+              echo "::error::contract is required for verify" >&2
+              publish_summary 2 ""
+              exit 2
+            fi
+            if [ -z "$INPUT_RPC_FIXTURE" ]; then
+              echo "::error::rpc-fixture is required for verify; live RPC verification is not supported by the action yet" >&2
+              publish_summary 2 ""
+              exit 2
+            fi
+            args=(verify artifact "$INPUT_WASM" --contract "$INPUT_CONTRACT" --rpc-fixture "$INPUT_RPC_FIXTURE" --json)
+            if [ -n "$INPUT_NETWORK" ]; then
+              args+=(--network "$INPUT_NETWORK")
+            fi
+            ;;
           *)
-            echo "::error::unsupported command '$INPUT_COMMAND'; expected inspect, diff, or compat"
+            echo "::error::unsupported command '$INPUT_COMMAND'; expected inspect, diff, compat, or verify"
             publish_summary 2 ""
             exit 2
             ;;
         esac
 
         set +e
-        stellar-contract-platform "${args[@]}" > "$report"
+        stellar-contract-platform "${args[@]}" > "$output_path"
         code=$?
         set -e
-        cat "$report"
+        cat "$output_path"
+        if [ -n "$sarif_output" ] && [ "$code" = "0" ]; then
+          script="${GITHUB_ACTION_PATH:-}/summary.py"
+          python=""
+          if command -v python3 >/dev/null 2>&1; then
+            python=python3
+          elif command -v python >/dev/null 2>&1; then
+            python=python
+          fi
+          if [ -n "$python" ] && [ -f "$script" ]; then
+            if ! "$python" "$script" --validate-sarif "$output_path"; then
+              echo "::error::CLI did not produce valid SARIF output at '$output_path'" >&2
+              exit 1
+            fi
+          fi
+        fi
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
-        echo "report=$report" >> "$GITHUB_OUTPUT"
-        publish_summary "$code" "$report"
+        if [ -n "$sarif_output" ]; then
+          echo "report=" >> "$GITHUB_OUTPUT"
+          echo "sarif=$sarif_output" >> "$GITHUB_OUTPUT"
+          publish_summary "$code" "$sarif_output"
+        else
+          echo "report=$report" >> "$GITHUB_OUTPUT"
+          echo "sarif=" >> "$GITHUB_OUTPUT"
+          publish_summary "$code" "$report"
+        fi
         exit "$code"

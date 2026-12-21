@@ -6,6 +6,27 @@ platform binaries with `.sha256` checksums, an SBOM, and build provenance; see
 [supply-chain.md](supply-chain.md) for the artifact list and verification
 commands.
 
+## Release checks and publishing
+
+On a `v*.*.*` tag the `Release` workflow:
+
+1. Builds and packages the three target archives, writes each `.sha256`, and
+   generates each `.cdx.json` SBOM.
+2. Runs `Verify release assets`, which checks every archive against its
+   `.sha256`, requires one SBOM per target and compares the SBOM's
+   `metadata.component.hashes` SHA-256 with the actual archive hash, and checks
+   that the tag (without `v`) matches `Cargo.toml`, `sdks/python/pyproject.toml`,
+   and `sdks/typescript/package.json`.
+3. Attests build provenance for all release files.
+4. Runs the final `Publish release assets` job, which uploads the verified
+   archives, checksums, and SBOMs to the GitHub Release only after both `verify`
+   and `attest` succeed.
+
+Before tagging, make sure the tag and the three version manifests agree; the
+checker is `python3 scripts/release-sbom.py --check-version vX.Y.Z`, and
+`scripts/release-sbom.py --self-test` covers the matching and mismatching
+SBOM-hash and version cases locally.
+
 ## Metadata
 
 Every crate inherits `keywords`, `categories`, and `readme` from

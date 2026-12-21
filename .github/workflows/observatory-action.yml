@@ -129,6 +129,84 @@ jobs:
         run: |
           test "${{ steps.missing_policy.outcome }}" = "failure"
 
+      - name: Inspect (SARIF)
+        id: inspect_sarif
+        uses: ./.github/actions/observatory
+        with:
+          command: inspect
+          wasm: demo/fixtures/new.wasm
+          security: "true"
+          format: sarif
+          sarif: observatory-inspect.sarif
+          path: crates/observatory-cli
+
+      - name: Assert SARIF output and report separation
+        shell: bash
+        run: |
+          test "${{ steps.inspect_sarif.outputs.sarif }}" = "observatory-inspect.sarif"
+          test -z "${{ steps.inspect_sarif.outputs.report }}"
+          test ! -e observatory-report.json
+          python3 -c "import json; d=json.load(open('observatory-inspect.sarif')); assert d['version']=='2.1.0' and d['runs'][0]['results'] is not None"
+
+      - name: Verify artifact against RPC fixture
+        id: verify
+        uses: ./.github/actions/observatory
+        with:
+          command: verify
+          wasm: fixtures/compat/head.wasm
+          contract: CAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQTD2L
+          rpc-fixture: docs/examples/rpc-fixture.json
+          network: testnet
+          path: crates/observatory-cli
+          report: observatory-verify.json
+
+      - name: Assert verification match
+        shell: bash
+        run: |
+          test "${{ steps.verify.outputs.exit-code }}" = "0"
+          grep -q '"status": "MATCH"' observatory-verify.json
+
+      - name: Verify rejects a missing rpc-fixture
+        id: verify_missing_fixture
+        continue-on-error: true
+        uses: ./.github/actions/observatory
+        with:
+          command: verify
+          wasm: fixtures/compat/head.wasm
+          contract: CAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQTD2L
+          path: crates/observatory-cli
+          report: observatory-verify-missing-fixture.json
+
+      - name: Inspect rejects SARIF without security
+        id: inspect_sarif_without_security
+        continue-on-error: true
+        uses: ./.github/actions/observatory
+        with:
+          command: inspect
+          wasm: demo/fixtures/new.wasm
+          format: sarif
+          path: crates/observatory-cli
+          sarif: observatory-invalid.sarif
+
+      - name: Diff rejects SARIF format
+        id: diff_sarif
+        continue-on-error: true
+        uses: ./.github/actions/observatory
+        with:
+          command: diff
+          baseline: demo/fixtures/old.wasm
+          wasm: demo/fixtures/new.wasm
+          format: sarif
+          path: crates/observatory-cli
+
+      - name: Assert invalid command and format combinations fail before the CLI
+        shell: bash
+        run: |
+          test "${{ steps.verify_missing_fixture.outcome }}" = "failure"
+          test "${{ steps.inspect_sarif_without_security.outcome }}" = "failure"
+          test "${{ steps.diff_sarif.outcome }}" = "failure"
+          test ! -e observatory-invalid.sarif
+
       - name: Assert job summary
         shell: bash
         run: |
@@ -136,11 +214,51 @@ jobs:
           grep -q "Stellar Contract Observatory: diff" "$GITHUB_STEP_SUMMARY"
           grep -q 'Compatibility status: `incompatible`' "$GITHUB_STEP_SUMMARY"
           grep -q 'Compatibility status: `compatible`' "$GITHUB_STEP_SUMMARY"
+          grep -q 'Verification status: `MATCH`' "$GITHUB_STEP_SUMMARY"
+          grep -q 'SARIF results:' "$GITHUB_STEP_SUMMARY"
 
       - name: Upload reports
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: observatory-reports
-          path: observatory-*.json
+          path: |
+            observatory-*.json
+            observatory-*.sarif
           if-no-files-found: error
           retention-days: 7
+
+  release-install:
+    name: Exercise pinned release download
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Inspect using the pinned release binary
+        uses: ./.github/actions/observatory
+        with:
+          version: v0.1.0
+          command: inspect
+          wasm: demo/fixtures/new.wasm
+          report: observatory-release-inspect.json
+
+      - name: Assert installed CLI version
+        shell: bash
+        run: |
+          version_output="$(stellar-contract-platform --version)"
+          echo "$version_output"
+          echo "$version_output" | grep -q '0\.1\.0'
+          grep -q '"version": "0\.1\.0"' observatory-release-inspect.json
+
+      - name: Missing release asset fails closed
+        id: missing_release
+        continue-on-error: true
+        uses: ./.github/actions/observatory
+        with:
+          version: v9.9.9
+          command: inspect
+          wasm: demo/fixtures/new.wasm
+
+      - name: Assert missing release asset failed
+        shell: bash
+        run: |
+          test "${{ steps.missing_release.outcome }}" = "failure"

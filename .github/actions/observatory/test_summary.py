@@ -153,6 +153,86 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("Compatibility status: `incompatible`.", compat_output)
         self.assertIn("| yes | function::x | removed \\| bad |", compat_output)
 
+    def test_verify_summaries_render_verdicts(self):
+        cases = [
+            ("MATCH", 0, "passed"),
+            ("MISMATCH", 7, "failed"),
+            ("INSUFFICIENT_DATA", 8, "failed"),
+        ]
+        for index, (status, exit_code, result) in enumerate(cases):
+            report = self.write_report(
+                f"verify-{index}.json",
+                {
+                    "kind": "verify",
+                    "data": {
+                        "status": status,
+                        "contract_id": "CABC",
+                        "network": "testnet",
+                        "local_wasm_hash": "aaa",
+                        "deployed_wasm_hash": None if status == "INSUFFICIENT_DATA" else "bbb",
+                        "detail": "detail | text",
+                    },
+                },
+            )
+            output = summary.render("verify", exit_code, report)
+            self.assertIn(f"| {result} | {exit_code} | verify-{index}.json |", output)
+            self.assertIn(f"Verification status: `{status}`.", output)
+            self.assertIn("| Contract | CABC |", output)
+            self.assertIn("| Deployed SHA-256 | - |" if status == "INSUFFICIENT_DATA" else "| Deployed SHA-256 | bbb |", output)
+            self.assertIn("detail \\| text", output)
+
+    def test_sarif_summary_renders_results_and_validates(self):
+        sarif_document = {
+            "version": "2.1.0",
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "runs": [
+                {
+                    "tool": {"driver": {"name": "observatory"}},
+                    "results": [
+                        {
+                            "ruleId": "unbounded-init",
+                            "level": "warning",
+                            "message": {"text": "message | one"},
+                            "locations": [
+                                {
+                                    "physicalLocation": {
+                                        "artifactLocation": {"uri": "contract.wasm"}
+                                    }
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        sarif_path = self.write_report("inspect.sarif", sarif_document)
+        self.assertIsNone(summary.validate_sarif(sarif_path))
+        self.assertIsNotNone(summary.validate_sarif(self.write_report("not-sarif.json", {"kind": "inspect"})))
+        output = summary.render("inspect", 0, sarif_path)
+        self.assertIn("SARIF results: 1 across 1 run(s)", output)
+        self.assertIn("| warning | unbounded-init | contract.wasm | message \\| one |", output)
+
+        invalid_path = self.write_report("broken.sarif", {"version": "2.1.0", "runs": []})
+        self.assertIsNotNone(summary.validate_sarif(invalid_path))
+        malformed = os.path.join(self.tempdir.name, "malformed.sarif")
+        with open(malformed, "w", encoding="utf-8") as handle:
+            handle.write("{not json")
+        self.assertIsNotNone(summary.validate_sarif(malformed))
+        self.assertIsNotNone(summary.validate_sarif(os.path.join(self.tempdir.name, "missing.sarif")))
+
+        truncated_results = [
+            {"ruleId": f"rule-{i}", "level": "warning", "message": {"text": f"msg-{i}"}}
+            for i in range(15)
+        ]
+        truncated_path = self.write_report(
+            "many.sarif",
+            {"version": "2.1.0", "runs": [{"tool": {}, "results": truncated_results}]},
+        )
+        truncated = summary.render("inspect", 0, truncated_path)
+        self.assertIn("rule-9", truncated)
+        self.assertNotIn("rule-10", truncated)
+        self.assertIn("Showing the first 10 of 15 items", truncated)
+
 
 if __name__ == "__main__":
     unittest.main()

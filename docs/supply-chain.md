@@ -18,12 +18,22 @@ Three targets are built by the `Release` workflow on a `v*.*.*` tag:
 
 The binaries are compiled with Rust `1.88.0`, the workspace MSRV, rather than a
 floating `stable`. A `Verify release assets` job runs after the build matrix and
-fails the release if any archive is missing, if its `.sha256` file is missing, or
-if `sha256sum -c` does not match.
+fails the release if any archive is missing, if its `.sha256` file is missing, if
+`sha256sum -c` does not match, or if any target's `.cdx.json` SBOM is missing,
+malformed, or does not describe the archive's actual SHA-256. It also checks that
+the tag (without its leading `v`) matches the workspace version in `Cargo.toml`,
+`sdks/python/pyproject.toml`, and `sdks/typescript/package.json`.
 
 The archive, its checksum, and its SBOM are also attested by GitHub Actions
 build provenance. The attestation is stored in GitHub's attestation store; it
-is not a separate release asset.
+is not a separate release asset. Assets are uploaded to the GitHub Release only
+by the final `Publish release assets` job, which runs after both `Verify release
+assets` and `Attest build provenance` succeed; a failed verification leaves the
+Release without uploaded assets.
+
+The composite GitHub Action downloads these release assets by tag and verifies
+the `.sha256` checksum before extracting the binary; see
+[`../.github/actions/observatory/README.md`](../.github/actions/observatory/README.md).
 
 ## SBOM
 
@@ -126,5 +136,18 @@ python3 scripts/release-sbom.py \
 cmp /tmp/release.cdx.json dist/stellar-contract-platform-v0.1.0-x86_64-unknown-linux-gnu.cdx.json
 ```
 
-`scripts/release-sbom.py --self-test` runs the script's built-in parser and
-determinism checks.
+`scripts/release-sbom.py --self-test` runs the script's built-in parser,
+determinism, SBOM-hash, and tag/version checks.
+
+To run the release checks locally against downloaded assets in `dist/`:
+
+```sh
+python3 scripts/release-sbom.py --check-version v0.1.0
+python3 scripts/release-sbom.py --verify-dist dist --tag v0.1.0
+```
+
+`--check-version` fails when the tag's `v`-stripped value differs from
+`Cargo.toml`, `sdks/python/pyproject.toml`, or `sdks/typescript/package.json`.
+`--verify-dist` requires one archive, `.sha256`, and `.cdx.json` per target and
+compares each SBOM's `metadata.component.hashes` SHA-256 value with the actual
+archive hash.

@@ -20,12 +20,18 @@ import hashlib
 import json
 import re
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import quote
 
 MAX_LOCK_BYTES = 16 * 1024 * 1024
 NAME_RE = re.compile(r'^name = "([^"]+)"$')
 VERSION_RE = re.compile(r'^version = "([^"]+)"$')
+TARGETS = (
+    ("x86_64-unknown-linux-gnu", "tar.gz"),
+    ("aarch64-apple-darwin", "tar.gz"),
+    ("x86_64-pc-windows-msvc", "zip"),
+)
 
 
 def parse_cargo_lock(text: str) -> list[tuple[str, str]]:
@@ -139,6 +145,112 @@ def render_sbom(bom: dict) -> str:
     return json.dumps(bom, indent=2, ensure_ascii=True) + "\n"
 
 
+def _section_version(text: str, section: str, pattern: str, label: str) -> str:
+    in_section = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("["):
+            in_section = line == section
+            continue
+        if in_section:
+            match = re.match(pattern, line)
+            if match:
+                return match.group(1)
+    raise ValueError(f"version not found in {label}")
+
+
+def check_versions(tag: str, root: Path) -> dict[str, str]:
+    """Check that the tag (without a leading v) matches every package manifest."""
+    expected = tag[1:] if tag.startswith("v") else tag
+    if not expected:
+        raise ValueError(f"invalid release tag: {tag!r}")
+    cargo = _section_version(
+        (root / "Cargo.toml").read_text(encoding="utf-8"),
+        "[workspace.package]",
+        r'^version\s*=\s*"([^"]+)"',
+        "Cargo.toml [workspace.package]",
+    )
+    python = _section_version(
+        (root / "sdks/python/pyproject.toml").read_text(encoding="utf-8"),
+        "[project]",
+        r'^version\s*=\s*"([^"]+)"',
+        "sdks/python/pyproject.toml [project]",
+    )
+    package = json.loads((root / "sdks/typescript/package.json").read_text(encoding="utf-8"))
+    if not isinstance(package, dict) or not isinstance(package.get("version"), str):
+        raise ValueError("version not found in sdks/typescript/package.json")
+    versions = {
+        "Cargo.toml": cargo,
+        "sdks/python/pyproject.toml": python,
+        "sdks/typescript/package.json": package["version"],
+    }
+    mismatches = [
+        f"{label}={value}" for label, value in versions.items() if value != expected
+    ]
+    if mismatches:
+        raise ValueError(
+            f"tag {tag} (version {expected}) does not match " + ", ".join(mismatches)
+        )
+    return versions
+
+
+def verify_sbom(archive: Path, sbom_path: Path, *, name: str, version: str | None = None) -> None:
+    if not sbom_path.is_file():
+        raise ValueError(f"missing SBOM {sbom_path.name} for {archive.name}")
+    try:
+        sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise ValueError(f"{sbom_path.name} is not valid JSON: {error}") from error
+    if not isinstance(sbom, dict):
+        raise ValueError(f"{sbom_path.name} is not a JSON object")
+    metadata = sbom.get("metadata")
+    component = metadata.get("component") if isinstance(metadata, dict) else None
+    if not isinstance(component, dict):
+        raise ValueError(f"{sbom_path.name} has no metadata.component")
+    if component.get("name") != name:
+        raise ValueError(
+            f"{sbom_path.name} component name {component.get('name')!r} != {name!r}"
+        )
+    if version is not None and component.get("version") != version:
+        raise ValueError(
+            f"{sbom_path.name} version {component.get('version')!r} != {version!r}"
+        )
+    hashes = component.get("hashes")
+    if not isinstance(hashes, list):
+        raise ValueError(f"{sbom_path.name} has no metadata.component.hashes")
+    expected = sha256_file(archive)
+    match = any(
+        isinstance(item, dict)
+        and item.get("alg") == "SHA-256"
+        and isinstance(item.get("content"), str)
+        and item["content"].lower() == expected
+        for item in hashes
+    )
+    if not match:
+        raise ValueError(
+            f"{sbom_path.name} does not match SHA-256 of {archive.name} "
+            f"(archive {expected})"
+        )
+
+
+def verify_dist(dist: Path, tag: str) -> None:
+    """Require every target archive, checksum, and SBOM to be present and consistent."""
+    expected_sboms = set()
+    for target, ext in TARGETS:
+        name = f"stellar-contract-platform-{tag}-{target}"
+        archive = dist / f"{name}.{ext}"
+        if not archive.is_file():
+            raise ValueError(f"missing release archive {archive.name}")
+        sbom_name = f"{name}.cdx.json"
+        expected_sboms.add(sbom_name)
+        verify_sbom(archive, dist / sbom_name, name=name, version=tag)
+    actual_sboms = {path.name for path in dist.glob("*.cdx.json")}
+    if actual_sboms != expected_sboms:
+        missing = sorted(expected_sboms - actual_sboms)
+        extra = sorted(actual_sboms - expected_sboms)
+        raise ValueError(f"SBOM set mismatch: missing={missing} extra={extra}")
+
+
 def self_test() -> None:
     lock = """\
 version = 3
@@ -177,6 +289,87 @@ version = "0.9.0"
         pass
     else:
         raise AssertionError("malformed package block was accepted")
+
+    # Release verification: matching and mismatching SBOM hashes and versions.
+    tag = "v1.2.3"
+    with tempfile.TemporaryDirectory() as tmp:
+        dist = Path(tmp) / "dist"
+        dist.mkdir()
+        for target, ext in TARGETS:
+            name = f"stellar-contract-platform-{tag}-{target}"
+            archive = dist / f"{name}.{ext}"
+            archive.write_bytes(f"archive-{target}".encode())
+            sbom = build_sbom(
+                packages,
+                name=name,
+                version=tag,
+                archive=archive,
+                target=target,
+            )
+            (dist / f"{name}.cdx.json").write_text(render_sbom(sbom), encoding="utf-8")
+        verify_dist(dist, tag)
+
+        first_sbom = dist / f"stellar-contract-platform-{tag}-x86_64-unknown-linux-gnu.cdx.json"
+        original = first_sbom.read_text(encoding="utf-8")
+        corrupted = json.loads(original)
+        corrupted["metadata"]["component"]["hashes"][0]["content"] = "0" * 64
+        first_sbom.write_text(render_sbom(corrupted), encoding="utf-8")
+        try:
+            verify_dist(dist, tag)
+        except ValueError as error:
+            assert "does not match SHA-256" in str(error), error
+        else:
+            raise AssertionError("mismatched SBOM hash was accepted")
+        first_sbom.write_text(original, encoding="utf-8")
+
+        wrong_version = json.loads(original)
+        wrong_version["metadata"]["component"]["version"] = "v9.9.9"
+        first_sbom.write_text(render_sbom(wrong_version), encoding="utf-8")
+        try:
+            verify_dist(dist, tag)
+        except ValueError as error:
+            assert "version" in str(error), error
+        else:
+            raise AssertionError("mismatched SBOM version was accepted")
+        first_sbom.write_text(original, encoding="utf-8")
+
+        first_sbom.unlink()
+        try:
+            verify_dist(dist, tag)
+        except ValueError as error:
+            assert "missing SBOM" in str(error), error
+        else:
+            raise AssertionError("missing SBOM was accepted")
+
+        # Tag/version consistency across Cargo.toml, pyproject.toml, package.json.
+        root = Path(tmp) / "repo"
+        (root / "sdks/python").mkdir(parents=True)
+        (root / "sdks/typescript").mkdir(parents=True)
+        (root / "Cargo.toml").write_text(
+            '[workspace.package]\nversion = "1.2.3"\n', encoding="utf-8"
+        )
+        (root / "sdks/python/pyproject.toml").write_text(
+            '[project]\nname = "x"\nversion = "1.2.3"\n', encoding="utf-8"
+        )
+        (root / "sdks/typescript/package.json").write_text(
+            '{"name": "x", "version": "1.2.3"}\n', encoding="utf-8"
+        )
+        check_versions("v1.2.3", root)
+        try:
+            check_versions("v1.2.4", root)
+        except ValueError as error:
+            assert "does not match" in str(error), error
+        else:
+            raise AssertionError("tag/version mismatch was accepted")
+        (root / "sdks/typescript/package.json").write_text(
+            '{"name": "x", "version": "1.2.4"}\n', encoding="utf-8"
+        )
+        try:
+            check_versions("v1.2.3", root)
+        except ValueError as error:
+            assert "package.json=1.2.4" in str(error), error
+        else:
+            raise AssertionError("package.json version mismatch was accepted")
     print("ok")
 
 
@@ -188,11 +381,27 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--name")
     parser.add_argument("--version")
     parser.add_argument("--target")
+    parser.add_argument("--verify-dist", type=Path, metavar="DIR")
+    parser.add_argument("--tag", help="release tag, e.g. v1.2.3 (with --verify-dist)")
+    parser.add_argument("--check-version", metavar="TAG")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
 
     if args.self_test:
         self_test()
+        return 0
+    if args.check_version is not None:
+        versions = check_versions(args.check_version, Path("."))
+        print(
+            f"tag {args.check_version} matches "
+            + ", ".join(f"{label}={value}" for label, value in versions.items())
+        )
+        return 0
+    if args.verify_dist is not None:
+        if not args.tag:
+            parser.error("--tag is required with --verify-dist")
+        verify_dist(args.verify_dist, args.tag)
+        print(f"verified {len(TARGETS)} release archives and SBOMs for {args.tag}")
         return 0
     if args.output is None:
         parser.error("--output is required")
