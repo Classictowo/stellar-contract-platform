@@ -156,6 +156,10 @@ pub struct PlatformConfig {
     /// the in-memory store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_store_path: Option<PathBuf>,
+    /// Optional file path for persistent API keys. Absent keeps the in-memory
+    /// store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_store_path: Option<PathBuf>,
     /// Reverse proxies whose forwarding headers are trusted. Empty disables
     /// forwarded-header handling.
     #[serde(default)]
@@ -178,6 +182,7 @@ impl Default for PlatformConfig {
             key_limits: BTreeMap::new(),
             cors: CorsConfig::default(),
             webhook_store_path: None,
+            key_store_path: None,
             trusted_proxies: TrustedProxyConfig::default(),
             security_headers: SecurityHeadersConfig::default(),
         }
@@ -540,14 +545,7 @@ impl PlatformConfig {
         for (route, limit) in &config.route_limits {
             validate_rate_limit_config(&format!("route_limits.{route}"), limit)?;
         }
-        for (key, limit) in &config.key_limits {
-            if key.trim().is_empty() {
-                return Err(ObservatoryError::invalid(
-                    "key_limits entries must have a non-empty API key id",
-                ));
-            }
-            validate_rate_limit_config(&format!("key_limits.{key}"), limit)?;
-        }
+        validate_key_limits(&config.key_limits)?;
         Ok(config)
     }
 
@@ -579,6 +577,19 @@ impl PlatformConfig {
     pub fn key_limit_for(&self, key_id: &str) -> Option<RateLimitConfig> {
         self.key_limits.get(key_id).copied()
     }
+}
+
+/// Validate configured per-key rate limits with the documented error wording.
+pub(crate) fn validate_key_limits(limits: &BTreeMap<String, RateLimitConfig>) -> Result<()> {
+    for (key, limit) in limits {
+        if key.trim().is_empty() {
+            return Err(ObservatoryError::invalid(
+                "key_limits entries must have a non-empty API key id",
+            ));
+        }
+        validate_rate_limit_config(&format!("key_limits.{key}"), limit)?;
+    }
+    Ok(())
 }
 
 fn validate_rate_limit_config(name: &str, limit: &RateLimitConfig) -> Result<()> {

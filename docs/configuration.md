@@ -95,6 +95,7 @@ api:
     abcdef0123456789:
       limit: 60
       window_secs: 60
+  key_store_path: /var/lib/observatory/keys.json  # optional; default is in-memory
   cors:
     allowed_origins:
       - https://app.example.com

@@ -36,9 +36,10 @@ X-API-Key: sco_<id>_<secret>
 
 Keys are random; only a SHA-256 hash is stored, and the hash is never returned.
 The plaintext is shown exactly once at creation. The default store is in memory;
-a `FileKeyStore` persists only ids, hashes, roles, labels, scopes, revocation
-state, expiry metadata, and last-used timestamps, so keys survive a restart
-without ever writing the plaintext to disk. For compromise response and
+set `api.key_store_path` to use a `FileKeyStore`, which persists only ids,
+hashes, roles, labels, scopes, revocation state, expiry metadata, and last-used
+timestamps, so keys survive a restart without ever writing the plaintext to
+disk. For compromise response and
 rotation, see the
 [API key compromise runbook](runbooks/api-key-compromise.md).
 
@@ -549,6 +550,6 @@ Typed Rust, Go, TypeScript, and Python clients live under
 - Deployment/verification endpoints over live RPC (blocked on the live
   transport, issue #13). `POST /api/v1/contracts/verify` is available with an
   offline fixture only.
-- Persistence of users, webhooks, jobs, or audit events across restarts.
-  API-key persistence is available through `FileKeyStore`; the default remains
-  in memory.
+- Persistence of users, jobs, or audit events across restarts. Webhooks and
+  API keys can be persisted with `api.webhook_store_path` and
+  `api.key_store_path`; both default to in-memory stores.
