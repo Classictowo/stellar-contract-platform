@@ -640,6 +640,7 @@ pub const RULE_IDS: &[&str] = &[
     "spec.warning",
     "type.duplicate-case",
     "type.duplicate-field",
+    "type.unknown-type",
 ];
 
 /// Metadata for one audit rule.
@@ -744,7 +745,7 @@ pub const RULE_REGISTRY: &[RuleMetadata] = &[
         id: "function.unknown-type",
         default_severity: FindingSeverity::Error,
         experimental: false,
-        description: "Function parameter references an unknown type",
+        description: "Function parameter or return type references an unknown type",
     },
     RuleMetadata {
         id: "interface.duplicate-event",
@@ -817,6 +818,12 @@ pub const RULE_REGISTRY: &[RuleMetadata] = &[
         default_severity: FindingSeverity::Warn,
         experimental: true,
         description: "Struct declares a field more than once",
+    },
+    RuleMetadata {
+        id: "type.unknown-type",
+        default_severity: FindingSeverity::Error,
+        experimental: false,
+        description: "Type or event declaration references an unknown type",
     },
 ];
 
@@ -1255,6 +1262,20 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
                 });
             }
         }
+        for output in &function.outputs {
+            if references_unknown(interface, output) {
+                findings.push(Finding {
+                    id: "function.unknown-type".to_string(),
+                    severity: FindingSeverity::Error,
+                    message: format!(
+                        "function `{}` return type references an unknown type",
+                        function.name
+                    ),
+                    path: Some(format!("function::{}", function.name)),
+                    experimental: false,
+                });
+            }
+        }
     }
 
     for event in &interface.events {
@@ -1270,6 +1291,20 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
                 path: Some(format!("event::{}", event.name)),
                 experimental: false,
             });
+        }
+        for param in &event.params {
+            if references_unknown(interface, &param.ty) {
+                findings.push(Finding {
+                    id: "type.unknown-type".to_string(),
+                    severity: FindingSeverity::Error,
+                    message: format!(
+                        "event `{}` parameter `{}` references an unknown type",
+                        event.name, param.name
+                    ),
+                    path: Some(format!("event::{}", event.name)),
+                    experimental: false,
+                });
+            }
         }
     }
 
@@ -1322,6 +1357,20 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
                 experimental: true,
             });
         }
+        for field in &item.fields {
+            if references_unknown(interface, &field.ty) {
+                findings.push(Finding {
+                    id: "type.unknown-type".to_string(),
+                    severity: FindingSeverity::Error,
+                    message: format!(
+                        "struct `{}` field `{}` references an unknown type",
+                        item.name, field.name
+                    ),
+                    path: Some(format!("type::{}", item.name)),
+                    experimental: false,
+                });
+            }
+        }
     }
     for item in &interface.unions {
         for name in duplicate_names(item.cases.iter().map(|case| case.name.as_str())) {
@@ -1335,6 +1384,24 @@ pub fn audit_interface(interface: &ContractInterface) -> AuditReport {
                 path: Some(format!("type::{}", item.name)),
                 experimental: true,
             });
+        }
+        for case in &item.cases {
+            if case
+                .types
+                .iter()
+                .any(|ty| references_unknown(interface, ty))
+            {
+                findings.push(Finding {
+                    id: "type.unknown-type".to_string(),
+                    severity: FindingSeverity::Error,
+                    message: format!(
+                        "union `{}` case `{}` references an unknown type",
+                        item.name, case.name
+                    ),
+                    path: Some(format!("type::{}", item.name)),
+                    experimental: false,
+                });
+            }
         }
     }
     for item in interface
@@ -1751,6 +1818,70 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.id == "function.unknown-type"));
+    }
+
+    #[test]
+    fn duplicate_enum_discriminant_surfaces_as_spec_error() {
+        let report = audit_interface(&interface(vec![spec_enum(
+            "Status",
+            &[("Active", 0), ("Enabled", 0)],
+        )]));
+        assert!(report.findings.iter().any(|f| {
+            f.id == "spec.error" && f.message.contains("Status") && f.message.contains('0')
+        }));
+    }
+
+    #[test]
+    fn unknown_return_type_is_located_function_finding() {
+        let report = audit_interface(&interface(vec![spec_function(
+            "f",
+            &[],
+            Some(ty_udt("Missing")),
+        )]));
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.id == "function.unknown-type" && f.path.as_deref() == Some("function::f"))
+            .expect("localized unknown return type finding");
+        assert_eq!(finding.severity, FindingSeverity::Error);
+        assert!(finding.message.contains("return"), "{}", finding.message);
+    }
+
+    #[test]
+    fn unknown_udt_in_fields_cases_and_event_params_is_located() {
+        let cases = [
+            (
+                vec![spec_struct("S", &[("field", ty_udt("Missing"))])],
+                "type::S",
+            ),
+            (
+                vec![spec_union("U", &[("Case", Some(vec![ty_udt("Missing")]))])],
+                "type::U",
+            ),
+            (
+                vec![spec_event(
+                    "E",
+                    &[],
+                    &[("param", ty_udt("Missing"), ScSpecEventParamLocationV0::Data)],
+                )],
+                "event::E",
+            ),
+        ];
+        for (entries, expected_path) in cases {
+            let report = audit_interface(&interface(entries));
+            let finding = report
+                .findings
+                .iter()
+                .find(|f| f.path.as_deref() == Some(expected_path))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no finding with path {expected_path}: {:?}",
+                        report.findings
+                    )
+                });
+            assert_eq!(finding.id, "type.unknown-type");
+            assert_eq!(finding.severity, FindingSeverity::Error);
+        }
     }
 
     fn module_with_metadata(entries: &[ScSpecEntry], sections: &[&str]) -> Vec<u8> {

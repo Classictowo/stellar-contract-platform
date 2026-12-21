@@ -315,10 +315,7 @@ pub fn parse_rpc_event(value: &Value) -> Result<EventRecord> {
         .get("contractId")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let ledger = object
-        .get("ledger")
-        .and_then(Value::as_u64)
-        .map(|value| value as u32);
+    let ledger = parse_ledger(object.get("ledger"))?;
     let tx_hash = object
         .get("txHash")
         .and_then(Value::as_str)
@@ -471,6 +468,15 @@ fn record_from_contract_event(event: &ContractEvent) -> Result<EventRecord> {
     )
 }
 
+fn parse_ledger(value: Option<&Value>) -> Result<Option<u32>> {
+    let Some(raw) = value.and_then(Value::as_u64) else {
+        return Ok(None);
+    };
+    u32::try_from(raw).map(Some).map_err(|_| {
+        ObservatoryError::decode(format!("event `ledger` value {raw} exceeds u32::MAX"))
+    })
+}
+
 fn record_from_parts(
     contract_id: Option<String>,
     ledger: Option<u32>,
@@ -526,10 +532,7 @@ fn parse_event(value: &Value) -> Result<EventRecord> {
                 .map(str::to_string);
         }
         if record.ledger.is_none() {
-            record.ledger = object
-                .get("ledger")
-                .and_then(Value::as_u64)
-                .map(|value| value as u32);
+            record.ledger = parse_ledger(object.get("ledger"))?;
         }
         if record.tx_hash.is_none() {
             record.tx_hash = object
@@ -570,10 +573,7 @@ fn parse_event(value: &Value) -> Result<EventRecord> {
             .get("contractId")
             .and_then(Value::as_str)
             .map(str::to_string),
-        object
-            .get("ledger")
-            .and_then(Value::as_u64)
-            .map(|value| value as u32),
+        parse_ledger(object.get("ledger"))?,
         object
             .get("txHash")
             .and_then(Value::as_str)
@@ -1269,6 +1269,55 @@ mod tests {
             }
             payload_len += 1;
         }
+    }
+
+    #[test]
+    fn rejects_ledger_values_that_overflow_u32() {
+        let overflow = u64::from(u32::MAX) + 1;
+        let rpc = json!({
+            "ledger": overflow,
+            "topic": [symbol_base64("transfer")],
+            "value": symbol_base64("amount")
+        });
+        let error = parse_rpc_event(&rpc).unwrap_err();
+        assert_eq!(error.code(), observatory_core::ErrorCode::Decode);
+        assert!(error.to_string().contains("ledger"), "{error}");
+
+        let fixture = json!([{ "ledger": overflow, "topics": [], "data": null }]);
+        let error = parse_events(&fixture).unwrap_err();
+        assert_eq!(error.code(), observatory_core::ErrorCode::Decode);
+        assert!(error.to_string().contains("ledger"), "{error}");
+
+        let raw = json!({
+            "events": [{ "xdr": contract_event_base64(None), "ledger": overflow }]
+        });
+        let error = parse_events(&raw).unwrap_err();
+        assert_eq!(error.code(), observatory_core::ErrorCode::Decode);
+        assert!(error.to_string().contains("ledger"), "{error}");
+    }
+
+    #[test]
+    fn accepts_u32_max_ledger_and_missing_ledger() {
+        let max = u64::from(u32::MAX);
+        let rpc = json!({
+            "ledger": max,
+            "topic": [symbol_base64("transfer")],
+            "value": symbol_base64("amount")
+        });
+        assert_eq!(parse_rpc_event(&rpc).unwrap().ledger, Some(u32::MAX));
+
+        let fixture = json!([
+            { "ledger": max, "topics": [], "data": null },
+            { "topics": [], "data": null }
+        ]);
+        let events = parse_events(&fixture).unwrap();
+        assert_eq!(events[0].ledger, Some(u32::MAX));
+        assert_eq!(events[1].ledger, None);
+
+        let raw = json!({
+            "events": [{ "xdr": contract_event_base64(None), "ledger": max }]
+        });
+        assert_eq!(parse_events(&raw).unwrap()[0].ledger, Some(u32::MAX));
     }
 
     #[test]

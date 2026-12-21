@@ -292,7 +292,14 @@ pub fn network_contract_from_wasm(
     contract_id: Option<&str>,
     wasm: &[u8],
 ) -> Result<NetworkContract> {
-    let interface = ContractInterface::from_wasm(wasm).ok();
+    let interface = match observatory_wasm::extract_custom_section(
+        wasm,
+        observatory_wasm::CONTRACT_SPEC_SECTION,
+    ) {
+        Ok(None) => None,
+        Ok(Some(section)) => Some(ContractInterface::from_spec_bytes(&section)?),
+        Err(_) => None,
+    };
     let interface_sha256 = interface
         .as_ref()
         .map(ContractInterface::fingerprint)
@@ -1042,6 +1049,25 @@ mod tests {
             .map(|name| observatory_testutil::spec::spec_function(name, &[], None))
             .collect::<Vec<_>>();
         observatory_testutil::module_with_spec(&entries)
+    }
+
+    #[test]
+    fn network_contract_reports_corrupt_spec_as_error_and_absent_spec_as_none() {
+        let corrupt = observatory_testutil::module_with_custom_section(
+            observatory_testutil::CONTRACT_SPEC_SECTION,
+            &[0, 0, 0],
+        );
+        let error = network_contract_from_wasm("mainnet", None, &corrupt).unwrap_err();
+        assert!(
+            error.to_string().contains("truncated spec entry"),
+            "{error}"
+        );
+
+        let absent =
+            network_contract_from_wasm("mainnet", None, &observatory_testutil::minimal_module())
+                .unwrap();
+        assert!(absent.interface.is_none());
+        assert!(absent.interface_sha256.is_none());
     }
 
     #[test]
