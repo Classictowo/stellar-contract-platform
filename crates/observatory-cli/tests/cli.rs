@@ -645,6 +645,229 @@ fn diff_and_compat_report_breaking_change() {
         .stdout(predicate::str::contains("incompatible"));
 }
 
+#[cfg(not(feature = "live"))]
+#[test]
+fn rpc_commands_without_fixture_report_missing_live_feature() {
+    let wasm = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
+    let wasm_file = write_temp(&wasm, ".wasm");
+    let wasm_path = wasm_file.path().to_str().unwrap();
+    let contract_id = format!("{}", stellar_strkey::Contract([9u8; 32]));
+    let url = "https://rpc.example.org";
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["deployment", "inspect", &contract_id, "--rpc-url", url],
+        vec![
+            "verify",
+            "artifact",
+            wasm_path,
+            "--contract",
+            &contract_id,
+            "--rpc-url",
+            url,
+        ],
+        vec![
+            "verify",
+            "interface",
+            wasm_path,
+            "--contract",
+            &contract_id,
+            "--rpc-url",
+            url,
+        ],
+        vec!["events", "--rpc-url", url],
+    ];
+    for args in cases {
+        binary()
+            .args(&args)
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(
+                "live RPC transport is not enabled in this build",
+            ))
+            .stderr(predicate::str::contains("--features live"))
+            .stderr(predicate::str::contains("--rpc-fixture"));
+    }
+}
+
+#[cfg(not(feature = "live"))]
+#[test]
+fn events_without_input_still_fails_without_live_feature() {
+    binary()
+        .args(["events"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--features live"));
+}
+
+#[cfg(feature = "live")]
+fn serve_rpc_fixture(fixture: &str) -> String {
+    use observatory_rpc::{MockTransport, Transport};
+    use std::io::{Read, Write as _};
+
+    let value: Value = serde_json::from_str(fixture).expect("fixture JSON");
+    let transport = MockTransport::from_json(&value).expect("mock transport");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local server");
+    let addr = listener.local_addr().expect("local address");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            while header_end.is_none() {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                header_end = buffer.windows(4).position(|window| window == b"\r\n\r\n");
+            }
+            let Some(header_end) = header_end else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&buffer[..header_end]).to_ascii_lowercase();
+            let content_length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let body_start = header_end + 4;
+            while buffer.len() < body_start + content_length {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            let body_end = (body_start + content_length).min(buffer.len());
+            let Ok(request) = serde_json::from_slice::<Value>(&buffer[body_start..body_end]) else {
+                continue;
+            };
+            let Ok(response) = transport.send(&request) else {
+                continue;
+            };
+            let bytes = serde_json::to_vec(&response).expect("response JSON");
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                bytes.len()
+            );
+            let _ = stream.write_all(headers.as_bytes());
+            let _ = stream.write_all(&bytes);
+            let _ = stream.flush();
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[cfg(feature = "live")]
+#[test]
+fn deployment_inspect_uses_live_rpc_url_without_fixture() {
+    let wasm = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
+    let contract_id = format!("{}", stellar_strkey::Contract([9u8; 32]));
+    let url = serve_rpc_fixture(&deployment_fixture([7u8; 32], &wasm));
+    binary()
+        .args([
+            "deployment",
+            "inspect",
+            &contract_id,
+            "--rpc-url",
+            &url,
+            "--json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"found\": true"));
+}
+
+#[cfg(feature = "live")]
+#[test]
+fn verify_artifact_uses_live_rpc_url_without_fixture() {
+    let wasm = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
+    let wasm_file = write_temp(&wasm, ".wasm");
+    let contract_id = format!("{}", stellar_strkey::Contract([9u8; 32]));
+    let url = serve_rpc_fixture(&instance_fixture([7u8; 32]));
+    binary()
+        .args([
+            "verify",
+            "artifact",
+            wasm_file.path().to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-url",
+            &url,
+            "--json",
+        ])
+        .assert()
+        .code(7)
+        .stdout(predicate::str::contains("\"status\": \"MISMATCH\""));
+}
+
+#[cfg(feature = "live")]
+#[test]
+fn verify_interface_uses_live_rpc_url_without_fixture() {
+    let wasm = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
+    let wasm_file = write_temp(&wasm, ".wasm");
+    let contract_id = format!("{}", stellar_strkey::Contract([9u8; 32]));
+    let url = serve_rpc_fixture(&deployment_fixture([7u8; 32], &wasm));
+    binary()
+        .args([
+            "verify",
+            "interface",
+            wasm_file.path().to_str().unwrap(),
+            "--contract",
+            &contract_id,
+            "--rpc-url",
+            &url,
+            "--json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"interface_match\": true"));
+}
+
+#[cfg(feature = "live")]
+#[test]
+fn events_rpc_uses_live_url_and_configured_endpoint() {
+    use stellar_xdr::{Limits, ScVal, WriteXdr};
+    let value = ScVal::Bool(true).to_xdr_base64(Limits::none()).unwrap();
+    let fixture = format!(
+        r#"{{"getEvents":{{"events":[{{"contractId":"CAAA","type":"contract","topics":["{value}"],"data":"{value}"}}]}}}}"#
+    );
+    let url = serve_rpc_fixture(&fixture);
+    binary()
+        .args(["events", "--rpc-url", &url, "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"returned\": 1"));
+
+    let config = write_temp(
+        format!("rpc:\n  endpoint: {url}\nproject:\n  network: testnet\n").as_bytes(),
+        ".yml",
+    );
+    binary()
+        .args([
+            "events",
+            "--config",
+            config.path().to_str().unwrap(),
+            "--json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"returned\": 1"));
+}
+
+#[cfg(feature = "live")]
+#[test]
+fn live_rpc_rejects_ssrf_blocked_endpoint_before_connecting() {
+    binary()
+        .args(["events", "--rpc-url", "https://169.254.169.254"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("169.254.169.254"))
+        .stderr(predicate::str::contains("blocked by the SSRF policy"));
+}
+
 #[test]
 fn events_filters_fixture() {
     use stellar_xdr::{Limits, ScSymbol, StringM, WriteXdr};
@@ -803,12 +1026,17 @@ fn completions_emit_non_empty_scripts() {
 
 #[test]
 fn doctor_reports_capabilities() {
+    let transport = if cfg!(feature = "live") {
+        "live HTTP transport"
+    } else {
+        "fixture/mock only"
+    };
     binary()
         .args(["doctor", "--json"])
         .assert()
         .success()
         .stdout(predicate::str::contains("fingerprint"))
-        .stdout(predicate::str::contains("fixture/mock only"));
+        .stdout(predicate::str::contains(transport));
 }
 
 #[test]
@@ -2150,7 +2378,7 @@ fn audit_rules_lists_every_rule_in_text_and_json() {
         .stdout(predicate::str::contains(
             "artifact.memory64\tWARN\texperimental\t",
         ))
-        .stdout(predicate::str::contains("25 rules (14 experimental)"))
+        .stdout(predicate::str::contains("26 rules (15 experimental)"))
         .get_output()
         .stdout
         .clone();
@@ -2159,7 +2387,7 @@ fn audit_rules_lists_every_rule_in_text_and_json() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Audit rules:").not())
-        .stdout(predicate::str::contains("25 rules").not())
+        .stdout(predicate::str::contains("26 rules").not())
         .stdout(predicate::str::contains("artifact.no-code\tWARN\tstable"))
         .get_output()
         .stdout

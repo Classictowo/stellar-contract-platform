@@ -43,12 +43,14 @@ matrix.
 
 ## Known limitations
 
-- **No live RPC transport.** Deployment and verification use a deterministic
-  fixture transport. `--rpc-url` is validated but not dialled (issue #13).
+- **Live RPC is opt-in.** Default builds remain fixture-only; rebuilding
+  `observatory-cli` with `--features live` enables live transport for
+  `deployment inspect`, `verify artifact`, `verify interface`, and `events`.
+  `verify batch` and the REST API remain fixture-backed.
 - **Hash-only artifact verification.** No source-level reproducibility; no
   rebuild (future).
-- **No deployed interface comparison.** The deployed WASM is not fetched
-  (issue #14/#15).
+- **Deployed interfaces are fetched by hash during verification.** Interface
+  comparison is available for `verify interface`; source-level comparison is not.
 - **No persistence.** API keys, users, audit events, and webhooks are in-memory
   only; a restart loses them.
 - **No webhooks, SDKs, or GitHub Action** yet.
@@ -58,8 +60,7 @@ matrix.
 
 ## Active development areas
 
-- Live RPC transport and SSRF hardening (must land together; #13).
-- Deployed code retrieval and interface comparison (#14, #15).
+- Extending opt-in live RPC transport to `verify batch` and the REST API.
 - Rename detection (#8).
 - Configurable compatibility policy file (#12).
 - Persistence and webhook delivery (planned).
@@ -86,8 +87,10 @@ criteria, Testing, an example commit message, and guidelines. See
 - API keys are random and stored only as SHA-256 hashes (never serialized).
 - Authorization is enforced per endpoint.
 - HTTP bodies, artifacts, and header counts are bounded.
-- No server-initiated HTTP requests exist yet, so SSRF is structurally absent;
-  the live transport must add SSRF validation before it lands.
+- Live RPC is off by default and requires an explicit build feature; when
+  enabled, endpoint validation and `SsrfPolicy` run before every request, with
+  redirects and environment proxies disabled and response bodies bounded.
+  Default CLI builds reject fixture-less RPC commands without making a request.
 
 ## Deployment and release status
 

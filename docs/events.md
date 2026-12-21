@@ -111,8 +111,10 @@ normalized fields and do not special-case diagnostic events.
   Declared events describe *shape*; fixtures contain *instances*.
 - Topics that are not symbols or strings cannot be text-filtered, but are still
   matched against their rendered JSON.
-- Historical event retrieval is opt-in and offline-only in the test suite. The
-  `events --rpc-fixture` path reads a mock `getEvents` response, normalizes
-  `contractId`/`ledger`/`txHash`/`type`/`topic`/`value`, and paginates using the
-  returned cursor. Live network fetching is not wired into the CLI yet; fixtures
-  remain the supported deterministic path.
+- Historical event retrieval is opt-in and offline-only in the default test
+  suite. The `events --rpc-fixture` path reads a mock `getEvents` response,
+  normalizes `contractId`/`ledger`/`txHash`/`type`/`topic`/`value`, and paginates
+  using the returned cursor. A CLI built with `--features live` can fetch the
+  same pages from `--rpc-url`, configured `rpc.endpoint`, or the resolved
+  network default; endpoint validation and the SSRF policy apply before any
+  request. Default builds remain fixture-only.

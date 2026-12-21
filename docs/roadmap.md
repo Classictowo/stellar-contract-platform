@@ -6,11 +6,10 @@ GitHub issues.
 
 ## Near term
 
-- Wire the opt-in live HTTPS RPC transport into `deployment inspect` and
-  `verify` commands (the library `HttpTransport` behind the `live` feature
-  already ships; see [deployment.md](deployment.md#live-https-transport)).
-- Live deployed-code retrieval for `verify interface` (fixture-backed retrieval
-  and interface comparison already ship; see [verification.md](verification.md)).
+- Extend the opt-in live HTTPS RPC transport (wired into CLI `deployment
+  inspect`, `verify artifact`, `verify interface`, and `events` behind
+  `--features live`) to `verify batch` and the REST API; see
+  [deployment.md](deployment.md#live-https-transport).
 
 ## Medium term
 
