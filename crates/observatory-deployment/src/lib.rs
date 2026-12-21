@@ -6,14 +6,15 @@
 //! nothing about the RPC shape is invented.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
 
 use observatory_core::limits::MAX_WASM_BYTES;
 use observatory_core::{ObservatoryError, Result};
 use observatory_diff::{diff, InterfaceDiff};
 use observatory_interface::ContractInterface;
 use observatory_rpc::{LedgerEntryResult, RpcClient, Transport};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use stellar_xdr::{
     ContractDataDurability, ContractExecutable, ContractId, Hash, LedgerEntryData, LedgerKey,
     LedgerKeyContractCode, LedgerKeyContractData, Limits, ReadXdr, ScAddress, ScContractInstance,
@@ -377,6 +378,279 @@ fn verdict(left: Option<&str>, right: Option<&str>) -> ComparisonVerdict {
         (Some(left), Some(right)) if left == right => ComparisonVerdict::Match,
         (Some(_), Some(_)) => ComparisonVerdict::Mismatch,
         _ => ComparisonVerdict::Unknown,
+    }
+}
+
+/// Schema version accepted by [`parse_manifest`] and [`validate_manifest`].
+pub const MANIFEST_VERSION: u32 = 1;
+
+/// Default left-side network label when a manifest side omits `network`.
+pub const DEFAULT_LEFT_NETWORK: &str = "mainnet";
+
+/// Default right-side network label when a manifest side omits `network`.
+pub const DEFAULT_RIGHT_NETWORK: &str = "testnet";
+
+/// One side of a manifest-driven comparison.
+///
+/// Exactly one of `wasm` or `fixture` must be set. Paths are resolved by the
+/// caller (normally relative to the manifest file).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestSide {
+    /// Local WASM artifact path.
+    #[serde(default)]
+    pub wasm: Option<PathBuf>,
+    /// JSON RPC fixture path. Requires `contract` on the containing entry.
+    #[serde(default)]
+    pub fixture: Option<PathBuf>,
+    /// Network label. Defaults to `mainnet` for the left side and `testnet`
+    /// for the right side when omitted.
+    #[serde(default)]
+    pub network: Option<String>,
+}
+
+/// One named contract in a comparison manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestContract {
+    /// Stable, unique name used to identify this contract in the report.
+    pub name: String,
+    /// Contract id, required when either side loads from an RPC fixture.
+    #[serde(default)]
+    pub contract: Option<String>,
+    /// Left side of the comparison.
+    pub left: ManifestSide,
+    /// Right side of the comparison.
+    pub right: ManifestSide,
+}
+
+/// A versioned manifest describing several contracts to compare at once.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonManifest {
+    /// Manifest schema version; must be [`MANIFEST_VERSION`].
+    pub version: u32,
+    /// Contracts to compare, in report order.
+    pub contracts: Vec<ManifestContract>,
+}
+
+/// Parse and strictly validate a deployment comparison manifest.
+///
+/// Validation happens before any caller loads artifacts or contacts RPC, so a
+/// malformed manifest cannot cause a partial comparison. Errors identify the
+/// offending field path, for example `contracts[1].left`.
+pub fn parse_manifest(text: &str) -> Result<ComparisonManifest> {
+    let manifest: ComparisonManifest = serde_json::from_str(text).map_err(|error| {
+        ObservatoryError::decode(format!("invalid deployment manifest: {error}"))
+    })?;
+    validate_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+/// Validate a manifest without parsing it.
+pub fn validate_manifest(manifest: &ComparisonManifest) -> Result<()> {
+    if manifest.version != MANIFEST_VERSION {
+        return Err(ObservatoryError::invalid(format!(
+            "unsupported manifest version {}; expected {}",
+            manifest.version, MANIFEST_VERSION
+        )));
+    }
+    if manifest.contracts.is_empty() {
+        return Err(ObservatoryError::invalid(
+            "manifest must contain at least one contract",
+        ));
+    }
+    let mut names = BTreeSet::new();
+    for (index, contract) in manifest.contracts.iter().enumerate() {
+        let path = format!("contracts[{index}]");
+        if contract.name.trim().is_empty() {
+            return Err(ObservatoryError::invalid(format!(
+                "{path}.name must not be empty"
+            )));
+        }
+        if !names.insert(contract.name.as_str()) {
+            return Err(ObservatoryError::invalid(format!(
+                "{path}.name duplicates an earlier entry: {}",
+                contract.name
+            )));
+        }
+        validate_side(
+            &contract.left,
+            &format!("{path}.left"),
+            contract.contract.as_deref(),
+        )?;
+        validate_side(
+            &contract.right,
+            &format!("{path}.right"),
+            contract.contract.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_side(side: &ManifestSide, path: &str, contract: Option<&str>) -> Result<()> {
+    match (side.wasm.is_some(), side.fixture.is_some()) {
+        (true, false) | (false, true) => {}
+        _ => {
+            return Err(ObservatoryError::invalid(format!(
+                "{path} must specify exactly one of `wasm` or `fixture`"
+            )))
+        }
+    }
+    if side.fixture.is_some() && contract.is_none() {
+        return Err(ObservatoryError::invalid(format!(
+            "{path}.fixture requires `contract` on the entry"
+        )));
+    }
+    if let Some(network) = &side.network {
+        if network.trim().is_empty() {
+            return Err(ObservatoryError::invalid(format!(
+                "{path}.network must not be empty"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// One entry's outcome in a manifest comparison report.
+pub struct ManifestEntryOutcome {
+    /// Entry name from the manifest.
+    pub name: String,
+    /// Contract id from the manifest, when present.
+    pub contract_id: Option<String>,
+    /// Resolved left network label.
+    pub left_network: String,
+    /// Resolved right network label.
+    pub right_network: String,
+    /// The comparison, or the error that prevented it.
+    pub result: Result<NetworkComparison>,
+}
+
+/// Aggregate verdicts across every entry of a manifest comparison.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ManifestSummary {
+    /// Number of manifest entries.
+    pub total: usize,
+    /// Entries where both hashes and interfaces matched.
+    pub matched: usize,
+    /// Entries with at least one mismatch.
+    pub mismatched: usize,
+    /// Entries whose verdicts were unknown and not mismatched.
+    pub unknown: usize,
+    /// Entries that could not be compared.
+    pub errors: usize,
+    /// Overall hash verdict across all comparable entries.
+    pub hash: ComparisonVerdict,
+    /// Overall interface verdict across all comparable entries.
+    pub interface: ComparisonVerdict,
+}
+
+/// The result for one named contract in a manifest comparison.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ManifestEntryResult {
+    /// Stable name from the manifest.
+    pub name: String,
+    /// Contract id from the manifest, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_id: Option<String>,
+    /// Resolved left network label.
+    pub left_network: String,
+    /// Resolved right network label.
+    pub right_network: String,
+    /// The per-contract comparison, when it succeeded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<NetworkComparison>,
+    /// Error detail when the entry could not be compared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Combined, deterministic report for a manifest comparison.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ManifestComparisonReport {
+    /// Manifest schema version.
+    pub version: u32,
+    /// Aggregate outcome across all entries.
+    pub summary: ManifestSummary,
+    /// Per-contract results, in manifest order.
+    pub contracts: Vec<ManifestEntryResult>,
+}
+
+/// Assemble a combined report from per-entry outcomes.
+///
+/// Comparison errors are recorded per entry rather than aborting the run, so
+/// one unavailable contract cannot hide the verdicts of the others. The
+/// summary aggregates only comparable entries.
+#[must_use]
+pub fn build_manifest_report(
+    version: u32,
+    outcomes: Vec<ManifestEntryOutcome>,
+) -> ManifestComparisonReport {
+    let mut contracts = Vec::with_capacity(outcomes.len());
+    let mut matched = 0;
+    let mut mismatched = 0;
+    let mut unknown = 0;
+    let mut errors = 0;
+    let mut hashes = Vec::new();
+    let mut interfaces = Vec::new();
+
+    for outcome in outcomes {
+        match outcome.result {
+            Ok(comparison) => {
+                match (comparison.hash, comparison.interface) {
+                    (ComparisonVerdict::Match, ComparisonVerdict::Match) => matched += 1,
+                    (ComparisonVerdict::Mismatch, _) | (_, ComparisonVerdict::Mismatch) => {
+                        mismatched += 1
+                    }
+                    _ => unknown += 1,
+                }
+                hashes.push(comparison.hash);
+                interfaces.push(comparison.interface);
+                contracts.push(ManifestEntryResult {
+                    name: outcome.name,
+                    contract_id: outcome.contract_id,
+                    left_network: outcome.left_network,
+                    right_network: outcome.right_network,
+                    comparison: Some(comparison),
+                    error: None,
+                });
+            }
+            Err(error) => {
+                errors += 1;
+                contracts.push(ManifestEntryResult {
+                    name: outcome.name,
+                    contract_id: outcome.contract_id,
+                    left_network: outcome.left_network,
+                    right_network: outcome.right_network,
+                    comparison: None,
+                    error: Some(error.to_string()),
+                });
+            }
+        }
+    }
+
+    ManifestComparisonReport {
+        version,
+        summary: ManifestSummary {
+            total: contracts.len(),
+            matched,
+            mismatched,
+            unknown,
+            errors,
+            hash: aggregate_verdict(hashes),
+            interface: aggregate_verdict(interfaces),
+        },
+        contracts,
+    }
+}
+
+fn aggregate_verdict(verdicts: Vec<ComparisonVerdict>) -> ComparisonVerdict {
+    if verdicts.contains(&ComparisonVerdict::Mismatch) {
+        ComparisonVerdict::Mismatch
+    } else if verdicts.contains(&ComparisonVerdict::Match) {
+        ComparisonVerdict::Match
+    } else {
+        ComparisonVerdict::Unknown
     }
 }
 
@@ -1277,5 +1551,189 @@ mod tests {
             check_executable_hash(Some(&hash), None).status,
             ExecutableHashStatus::Unavailable
         );
+    }
+
+    fn manifest_side(path: &str) -> ManifestSide {
+        ManifestSide {
+            wasm: Some(PathBuf::from(path)),
+            fixture: None,
+            network: None,
+        }
+    }
+
+    fn manifest_entry(name: &str) -> ManifestContract {
+        ManifestContract {
+            name: name.to_string(),
+            contract: None,
+            left: manifest_side("left.wasm"),
+            right: manifest_side("right.wasm"),
+        }
+    }
+
+    #[test]
+    fn manifest_accepts_valid_entries() {
+        let manifest = ComparisonManifest {
+            version: MANIFEST_VERSION,
+            contracts: vec![manifest_entry("token"), manifest_entry("vault")],
+        };
+        validate_manifest(&manifest).unwrap();
+    }
+
+    #[test]
+    fn manifest_rejects_unsupported_version() {
+        let text = r#"{"version":2,"contracts":[{"name":"token","left":{"wasm":"a.wasm"},"right":{"wasm":"b.wasm"}}]}"#;
+        let error = parse_manifest(text).unwrap_err();
+        assert!(error.to_string().contains("unsupported manifest version 2"));
+    }
+
+    #[test]
+    fn manifest_rejects_empty_contract_list() {
+        let text = r#"{"version":1,"contracts":[]}"#;
+        let error = parse_manifest(text).unwrap_err();
+        assert!(error.to_string().contains("at least one contract"));
+    }
+
+    #[test]
+    fn manifest_rejects_unknown_fields() {
+        let text = r#"{"version":1,"contracts":[],"extra":true}"#;
+        let error = parse_manifest(text).unwrap_err();
+        assert!(error.to_string().contains("invalid deployment manifest"));
+    }
+
+    #[test]
+    fn manifest_rejects_duplicate_names_with_path() {
+        let mut manifest = ComparisonManifest {
+            version: MANIFEST_VERSION,
+            contracts: vec![manifest_entry("token"), manifest_entry("token")],
+        };
+        manifest.contracts[1].name = "token".to_string();
+        let error = validate_manifest(&manifest).unwrap_err();
+        assert!(error.to_string().contains("contracts[1].name"));
+    }
+
+    #[test]
+    fn manifest_rejects_empty_name_with_path() {
+        let manifest = ComparisonManifest {
+            version: MANIFEST_VERSION,
+            contracts: vec![manifest_entry("  ")],
+        };
+        let error = validate_manifest(&manifest).unwrap_err();
+        assert!(error.to_string().contains("contracts[0].name"));
+    }
+
+    #[test]
+    fn manifest_requires_exactly_one_source_per_side() {
+        let mut manifest = ComparisonManifest {
+            version: MANIFEST_VERSION,
+            contracts: vec![manifest_entry("token")],
+        };
+        manifest.contracts[0].left.fixture = Some(PathBuf::from("fixture.json"));
+        let error = validate_manifest(&manifest).unwrap_err();
+        assert!(error.to_string().contains("contracts[0].left"));
+
+        manifest.contracts[0].left.fixture = None;
+        manifest.contracts[0].left.wasm = None;
+        let error = validate_manifest(&manifest).unwrap_err();
+        assert!(error.to_string().contains("contracts[0].left"));
+    }
+
+    #[test]
+    fn manifest_requires_contract_for_fixture_side() {
+        let mut manifest = ComparisonManifest {
+            version: MANIFEST_VERSION,
+            contracts: vec![manifest_entry("token")],
+        };
+        let mut side = manifest_side("fixture.json");
+        side.wasm = None;
+        side.fixture = Some(PathBuf::from("fixture.json"));
+        manifest.contracts[0].right = side;
+        let error = validate_manifest(&manifest).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("contracts[0].right.fixture requires `contract`"));
+    }
+
+    #[test]
+    fn manifest_report_summarizes_match_mismatch_and_error() {
+        let wasm = spec_module(&["hello"]);
+        let other = spec_module(&["hello", "extra"]);
+        let matched = compare_networks(
+            network_contract_from_wasm("mainnet", None, &wasm).unwrap(),
+            network_contract_from_wasm("testnet", None, &wasm).unwrap(),
+        );
+        let mismatched = compare_networks(
+            network_contract_from_wasm("mainnet", None, &wasm).unwrap(),
+            network_contract_from_wasm("testnet", None, &other).unwrap(),
+        );
+        let report = build_manifest_report(
+            MANIFEST_VERSION,
+            vec![
+                ManifestEntryOutcome {
+                    name: "same".to_string(),
+                    contract_id: None,
+                    left_network: "mainnet".to_string(),
+                    right_network: "testnet".to_string(),
+                    result: Ok(matched),
+                },
+                ManifestEntryOutcome {
+                    name: "different".to_string(),
+                    contract_id: None,
+                    left_network: "mainnet".to_string(),
+                    right_network: "testnet".to_string(),
+                    result: Ok(mismatched),
+                },
+                ManifestEntryOutcome {
+                    name: "failed".to_string(),
+                    contract_id: Some(contract_id()),
+                    left_network: "mainnet".to_string(),
+                    right_network: "testnet".to_string(),
+                    result: Err(ObservatoryError::invalid("fixture unavailable")),
+                },
+            ],
+        );
+
+        assert_eq!(report.version, MANIFEST_VERSION);
+        assert_eq!(report.summary.total, 3);
+        assert_eq!(report.summary.matched, 1);
+        assert_eq!(report.summary.mismatched, 1);
+        assert_eq!(report.summary.unknown, 0);
+        assert_eq!(report.summary.errors, 1);
+        assert_eq!(report.summary.hash, ComparisonVerdict::Mismatch);
+        assert_eq!(report.summary.interface, ComparisonVerdict::Mismatch);
+        assert!(report.contracts[0].comparison.is_some());
+        assert!(report.contracts[2].comparison.is_none());
+        assert!(report.contracts[2]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("fixture unavailable")));
+        assert_eq!(
+            report.contracts[2].contract_id.as_deref(),
+            Some(contract_id().as_str())
+        );
+    }
+
+    #[test]
+    fn manifest_report_aggregates_unknown_verdicts() {
+        let unknown_contract = || NetworkContract {
+            network: "mainnet".to_string(),
+            contract_id: None,
+            wasm_hash: None,
+            interface_sha256: None,
+            executable_hash_check: None,
+            interface: None,
+        };
+        let report = build_manifest_report(
+            MANIFEST_VERSION,
+            vec![ManifestEntryOutcome {
+                name: "unknown".to_string(),
+                contract_id: None,
+                left_network: "mainnet".to_string(),
+                right_network: "testnet".to_string(),
+                result: Ok(compare_networks(unknown_contract(), unknown_contract())),
+            }],
+        );
+        assert_eq!(report.summary.unknown, 1);
+        assert_eq!(report.summary.hash, ComparisonVerdict::Unknown);
+        assert_eq!(report.summary.interface, ComparisonVerdict::Unknown);
     }
 }

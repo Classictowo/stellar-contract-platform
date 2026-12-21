@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Deployment: `deployment manifest` compares multiple named contracts in one
+  deterministic report, with a versioned, strictly validated manifest, an
+  overall summary, per-contract verdicts, and isolated per-entry errors. See
+  `docs/deployment.md` (#240).
 - Output: CLI and API JSON envelopes include producer metadata (`tool`,
   `version`, `schema_version`, `kind`), including error reports. The library
   exposes `report_with_version` and `ErrorReport::from_error_with_version` for

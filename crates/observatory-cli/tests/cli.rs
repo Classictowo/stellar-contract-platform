@@ -1445,6 +1445,147 @@ fn deployment_compare_accepts_two_rpc_fixtures() {
         .stdout(predicate::str::contains("\"interface\": \"match\""));
 }
 
+#[test]
+fn deployment_manifest_reports_per_contract_and_summary_verdicts() {
+    let wasm = module_with_spec(&[spec_function("hello", &[], None)]);
+    let other = module_with_spec(&[spec_function("goodbye", &[], None)]);
+    let left = write_temp(&wasm, ".wasm");
+    let right = write_temp(&wasm, ".wasm");
+    let changed = write_temp(&other, ".wasm");
+    let manifest = serde_json::json!({
+        "version": 1,
+        "contracts": [
+            {
+                "name": "same",
+                "left": { "wasm": left.path().to_string_lossy() },
+                "right": { "wasm": right.path().to_string_lossy() }
+            },
+            {
+                "name": "changed",
+                "left": { "wasm": left.path().to_string_lossy() },
+                "right": { "wasm": changed.path().to_string_lossy() }
+            }
+        ]
+    })
+    .to_string();
+    let file = write_temp(manifest.as_bytes(), ".json");
+
+    binary()
+        .args([
+            "deployment",
+            "manifest",
+            file.path().to_str().unwrap(),
+            "--json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "\"kind\": \"deployment.manifest\"",
+        ))
+        .stdout(predicate::str::contains("\"name\": \"same\""))
+        .stdout(predicate::str::contains("\"name\": \"changed\""))
+        .stdout(predicate::str::contains("\"matched\": 1"))
+        .stdout(predicate::str::contains("\"mismatched\": 1"))
+        .stdout(predicate::str::contains("\"hash\": \"mismatch\""))
+        .stdout(predicate::str::contains("\"interface\": \"mismatch\""));
+}
+
+#[test]
+fn deployment_manifest_compares_rpc_fixture_contracts() {
+    let wasm = module_with_spec(&[spec_function("hello", &[], None)]);
+    let contract_id = format!("{}", stellar_strkey::Contract([9u8; 32]));
+    let left_fixture = deployment_fixture([7u8; 32], &wasm);
+    let right_fixture = deployment_fixture([7u8; 32], &wasm);
+    let left = write_temp(left_fixture.as_bytes(), ".json");
+    let right = write_temp(right_fixture.as_bytes(), ".json");
+    let manifest = serde_json::json!({
+        "version": 1,
+        "contracts": [{
+            "name": "deployed",
+            "contract": contract_id,
+            "left": { "fixture": left.path().to_string_lossy(), "network": "mainnet" },
+            "right": { "fixture": right.path().to_string_lossy(), "network": "testnet" }
+        }]
+    })
+    .to_string();
+    let file = write_temp(manifest.as_bytes(), ".json");
+
+    binary()
+        .args([
+            "deployment",
+            "manifest",
+            file.path().to_str().unwrap(),
+            "--json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"total\": 1"))
+        .stdout(predicate::str::contains("\"matched\": 1"))
+        .stdout(predicate::str::contains("\"contract_id\":"))
+        .stdout(predicate::str::contains("\"hash\": \"match\""))
+        .stdout(predicate::str::contains("\"interface\": \"match\""));
+}
+
+#[test]
+fn deployment_manifest_rejects_invalid_entries_before_rpc() {
+    let manifest = r#"{"version":1,"contracts":[{"name":"token","left":{"fixture":"missing.json"},"right":{"wasm":"artifact.wasm"}}]}"#;
+    let file = write_temp(manifest.as_bytes(), ".json");
+
+    binary()
+        .args([
+            "deployment",
+            "manifest",
+            file.path().to_str().unwrap(),
+            "--json",
+        ])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains(
+            "contracts[0].left.fixture requires `contract`",
+        ));
+}
+
+#[test]
+fn deployment_manifest_keeps_results_when_one_entry_fails() {
+    let wasm = module_with_spec(&[spec_function("hello", &[], None)]);
+    let left = write_temp(&wasm, ".wasm");
+    let right = write_temp(&wasm, ".wasm");
+    let contract_id = format!("{}", stellar_strkey::Contract([9u8; 32]));
+    let manifest = serde_json::json!({
+        "version": 1,
+        "contracts": [
+            {
+                "name": "ok",
+                "left": { "wasm": left.path().to_string_lossy() },
+                "right": { "wasm": right.path().to_string_lossy() }
+            },
+            {
+                "name": "broken",
+                "contract": contract_id,
+                "left": { "fixture": "does-not-exist-wave12.json" },
+                "right": { "wasm": right.path().to_string_lossy() }
+            }
+        ]
+    })
+    .to_string();
+    let file = write_temp(manifest.as_bytes(), ".json");
+
+    binary()
+        .args([
+            "deployment",
+            "manifest",
+            file.path().to_str().unwrap(),
+            "--json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"matched\": 1"))
+        .stdout(predicate::str::contains("\"errors\": 1"))
+        .stdout(predicate::str::contains("\"name\": \"ok\""))
+        .stdout(predicate::str::contains("\"name\": \"broken\""))
+        .stdout(predicate::str::contains("\"error\":"));
+}
+
 fn metadata_module() -> Vec<u8> {
     use stellar_xdr::{
         Limits, ScEnvMetaEntry, ScEnvMetaEntryInterfaceVersion, ScMetaEntry, ScMetaV0, WriteXdr,
@@ -2150,7 +2291,7 @@ fn audit_rules_lists_every_rule_in_text_and_json() {
         .stdout(predicate::str::contains(
             "artifact.memory64\tWARN\texperimental\t",
         ))
-        .stdout(predicate::str::contains("25 rules (14 experimental)"))
+        .stdout(predicate::str::contains("26 rules (15 experimental)"))
         .get_output()
         .stdout
         .clone();
@@ -2159,7 +2300,7 @@ fn audit_rules_lists_every_rule_in_text_and_json() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Audit rules:").not())
-        .stdout(predicate::str::contains("25 rules").not())
+        .stdout(predicate::str::contains("26 rules").not())
         .stdout(predicate::str::contains("artifact.no-code\tWARN\tstable"))
         .get_output()
         .stdout

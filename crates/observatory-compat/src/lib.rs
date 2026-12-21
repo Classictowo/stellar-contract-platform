@@ -425,9 +425,7 @@ pub fn assess(
 mod tests {
     use super::*;
     use observatory_spec::normalize;
-    use observatory_testutil::spec::{
-        spec_event, spec_event_with_doc, spec_function, spec_struct,
-    };
+    use observatory_testutil::spec::{spec_event, spec_event_with_doc, spec_function, spec_struct};
     use stellar_xdr::{
         ScSpecEntry, ScSpecEventDataFormat, ScSpecEventParamLocationV0, ScSpecTypeDef,
     };

@@ -23,6 +23,7 @@ export const API_ERROR_CODES = [
   "rate_limited",
   "cors_origin_denied",
   "idempotency_conflict",
+  "key_expired",
 ] as const;
 
 /** Stable error codes returned by the API and engine. */

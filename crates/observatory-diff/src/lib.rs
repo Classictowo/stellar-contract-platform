@@ -681,21 +681,32 @@ fn docs_key(doc: &str, parts: &[String]) -> String {
 fn struct_docs_key(item: &SpecStruct) -> String {
     docs_key(
         &item.doc,
-        &item.fields.iter().map(|field| field.doc.clone()).collect::<Vec<_>>(),
+        &item
+            .fields
+            .iter()
+            .map(|field| field.doc.clone())
+            .collect::<Vec<_>>(),
     )
 }
 
 fn union_docs_key(item: &SpecUnion) -> String {
     docs_key(
         &item.doc,
-        &item.cases.iter().map(|case| case.doc.clone()).collect::<Vec<_>>(),
+        &item
+            .cases
+            .iter()
+            .map(|case| case.doc.clone())
+            .collect::<Vec<_>>(),
     )
 }
 
 fn enum_docs_key(doc: &str, cases: &[observatory_spec::SpecEnumCase]) -> String {
     docs_key(
         doc,
-        &cases.iter().map(|case| case.doc.clone()).collect::<Vec<_>>(),
+        &cases
+            .iter()
+            .map(|case| case.doc.clone())
+            .collect::<Vec<_>>(),
     )
 }
 
@@ -1634,7 +1645,12 @@ mod tests {
         ];
         for (old, new, name) in cases {
             let result = diff(&interface(vec![old]), &interface(vec![new]));
-            assert_eq!(result.changes.len(), 1, "unexpected changes: {:?}", result.changes);
+            assert_eq!(
+                result.changes.len(),
+                1,
+                "unexpected changes: {:?}",
+                result.changes
+            );
             assert_eq!(result.changes[0].kind, ChangeKind::TypeChanged);
             assert_eq!(result.changes[0].severity, Severity::Informational);
             assert_eq!(result.changes[0].path, format!("type::{name}"));
