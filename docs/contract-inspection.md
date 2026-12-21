@@ -2,6 +2,11 @@
 
 `inspect` answers "what is inside this artifact?" without executing it.
 
+`observatory_wasm::validate` is a full `wasmparser` validation pass: it checks
+function bodies, local indices, and memory operations in addition to section
+structure. `inspect` remains a bounded structural parser and does not validate
+code sections, so an invalid body can still be inspected.
+
 ## Reported fields
 
 | Field | Meaning |

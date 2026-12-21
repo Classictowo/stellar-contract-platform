@@ -19,7 +19,7 @@ use observatory_core::limits::{
 use observatory_core::{ObservatoryError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use wasmparser::{ElementItems, ExternalKind, KnownCustom, Parser, Payload, TypeRef};
+use wasmparser::{ElementItems, ExternalKind, KnownCustom, Parser, Payload, TypeRef, Validator};
 
 /// Custom section name carrying the Soroban contract specification.
 pub const CONTRACT_SPEC_SECTION: &str = "contractspecv0";
@@ -238,13 +238,7 @@ pub fn load_file(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Validate that `bytes` is a well-formed WASM module.
-pub fn validate(bytes: &[u8]) -> Result<()> {
-    inspect(bytes).map(|_| ())
-}
-
-/// Inspect a WASM module without executing it.
-pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
+fn check_module_preamble(bytes: &[u8]) -> Result<()> {
     if bytes.len() < 8 {
         return Err(ObservatoryError::wasm(
             "input is too short to be a WASM module",
@@ -261,6 +255,30 @@ pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
              only core WASM modules are in scope for contract inspection",
         ));
     }
+    Ok(())
+}
+
+/// Validate that `bytes` is a well-formed WASM module.
+///
+/// This performs a full `wasmparser` validation pass, including function
+/// bodies. [`inspect`] intentionally remains a bounded structural parser and
+/// does not validate code sections.
+pub fn validate(bytes: &[u8]) -> Result<()> {
+    check_module_preamble(bytes)?;
+    if bytes.len() > MAX_WASM_BYTES {
+        return Err(ObservatoryError::invalid(format!(
+            "input exceeds the {MAX_WASM_BYTES} byte limit"
+        )));
+    }
+    Validator::new()
+        .validate_all(bytes)
+        .map(|_| ())
+        .map_err(|error| ObservatoryError::wasm(error.to_string()))
+}
+
+/// Inspect a WASM module without executing it.
+pub fn inspect(bytes: &[u8]) -> Result<WasmReport> {
+    check_module_preamble(bytes)?;
 
     let mut report = WasmReport {
         size_bytes: bytes.len(),
@@ -646,6 +664,63 @@ mod tests {
             panic!("expected unsupported error");
         };
         assert!(message.contains("component"), "{message}");
+    }
+
+    #[test]
+    fn validate_rejects_type_invalid_function_body() {
+        let wasm = wat::parse_str("(module (func (result f64) i32.const 1))").unwrap();
+        assert!(inspect(&wasm).is_ok(), "inspect must stay a bounded parser");
+        let error = validate(&wasm).unwrap_err();
+        assert_eq!(error.code(), observatory_core::ErrorCode::Wasm);
+    }
+
+    #[test]
+    fn validate_rejects_invalid_local_index() {
+        let mut wasm = vec![0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
+        // Type section: one () -> () function type.
+        wasm.extend_from_slice(&[0x01, 0x04, 0x01, 0x60, 0x00, 0x00]);
+        // Function section: one function using type 0.
+        wasm.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
+        // Code section: one body with `local.get 5`, which has no such local.
+        wasm.extend_from_slice(&[0x0a, 0x06, 0x01, 0x04, 0x00, 0x20, 0x05, 0x0b]);
+        let error = validate(&wasm).unwrap_err();
+        assert_eq!(error.code(), observatory_core::ErrorCode::Wasm);
+    }
+
+    #[test]
+    fn validate_accepts_valid_modules() {
+        for wasm in [
+            minimal_module(),
+            module_with_custom_section("hello", &[1, 2, 3]),
+            wat::parse_str("(module (func (result i32) i32.const 1))").unwrap(),
+        ] {
+            validate(&wasm).unwrap();
+        }
+    }
+
+    #[test]
+    fn validate_preserves_preamble_error_codes() {
+        assert_eq!(
+            validate(&[0x00, b'a']).unwrap_err().code(),
+            observatory_core::ErrorCode::Wasm
+        );
+        assert_eq!(
+            validate(b"not wasm at all!!").unwrap_err().code(),
+            observatory_core::ErrorCode::Wasm
+        );
+        let component = [b"\0asm".as_slice(), &COMPONENT_PREAMBLE].concat();
+        assert_eq!(
+            validate(&component).unwrap_err().code(),
+            observatory_core::ErrorCode::Unsupported
+        );
+    }
+
+    #[test]
+    fn validate_rejects_oversized_input_before_validation() {
+        let mut oversized = vec![0u8; MAX_WASM_BYTES + 1];
+        oversized[0..8].copy_from_slice(&[0x00, b'a', b's', b'm', 0x01, 0, 0, 0]);
+        let error = validate(&oversized).unwrap_err();
+        assert_eq!(error.code(), observatory_core::ErrorCode::InvalidInput);
     }
 
     #[test]
