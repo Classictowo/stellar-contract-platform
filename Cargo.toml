@@ -48,7 +48,7 @@ stellar-strkey = "0.0.18"
 base64 = "0.22"
 getrandom = "0.2"
 serde_yaml_ng = "0.10"
-toml = "0.8"
+toml = "1.2"
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
