@@ -79,17 +79,23 @@ rendered for functions and types, and for the type and per-field/case members
 printed by `--type`. Documentation is omitted when empty; nothing is invented.
 The `--json` output is unchanged.
 
-### `events [<FILE>] [--rpc-fixture <FILE>] [--contract <ID>] [--topic <TEXT>] [--type <TYPE>] [--from-ledger <LEDGER>] [--to-ledger <LEDGER>] [--limit <N>]`
+### `events [<FILE>] [--rpc-fixture <FILE>] [--rpc-url <URL>] [--network <NET>] [--contract <ID>] [--topic <TEXT>] [--type <TYPE>] [--from-ledger <LEDGER>] [--to-ledger <LEDGER>] [--limit <N>]`
 
 Decodes an event fixture and filters it. `--from-ledger` and `--to-ledger` are
 inclusive ledger-sequence bounds; events without a ledger are excluded when
 either bound is set. The range is validated (`from <= to`); an inverted range
 is an invalid-input error (exit code `2`). `--limit` is applied last.
 
-`--rpc-fixture` instead reads a mock `getEvents` JSON-RPC fixture and paginates
-it offline: provide a `{ "__sequence": [page1, page2, ...] }` fixture where each
-page has `events`, and a `cursor` only when another page follows. Fetching is
-opt-in and offline; there is no live network path in the unit test suite.
+`--rpc-fixture` reads a mock `getEvents` JSON-RPC fixture and paginates it
+offline: provide a `{ "__sequence": [page1, page2, ...] }` fixture where each
+page has `events`, and a `cursor` only when another page follows.
+
+With a CLI built using `--features live`, omitting a fixture and file fetches
+`getEvents` from `--rpc-url`, then configured `rpc.endpoint`, then the resolved
+network's default RPC URL. The live path applies endpoint validation and the
+SSRF policy before any request. Without the `live` feature, omitting
+`--rpc-fixture` and the file fails with an actionable usage error (exit `2`).
+The default unit test suite stays offline.
 
 ### `diff <OLD> <NEW>`
 
@@ -112,10 +118,13 @@ document; see [compatibility.md](compatibility.md). The GitHub Action exposes
 Prints the artifact SHA-256 and, when a specification is present, the canonical
 interface fingerprint.
 
-### `deployment inspect <CONTRACT_ID> --rpc-fixture <FILE> [--network <NET>] [--rpc-url <URL>]`
+### `deployment inspect <CONTRACT_ID> [--rpc-fixture <FILE>] [--rpc-url <URL>] [--network <NET>]`
 
-Inspects a deployed contract using a deterministic RPC fixture. The live HTTP
-transport is not shipped yet; `--rpc-url` is validated and recorded only.
+Inspects a deployed contract. `--rpc-fixture` uses a deterministic RPC fixture.
+When it is absent and the CLI was built with `--features live`, the command uses
+`--rpc-url`, configured `rpc.endpoint`, or the resolved network default. Without
+the `live` feature, omitting `--rpc-fixture` fails with a usage error (exit `2`).
+Endpoint validation and the SSRF policy apply before any network request.
 
 ### `deployment compare --left-wasm <FILE> | --left-fixture <FILE> --right-wasm <FILE> | --right-fixture <FILE> [--contract <ID>] [--left-network <NET>] [--right-network <NET>]`
 
@@ -126,9 +135,12 @@ detail. `--contract` is required only when a side uses an RPC fixture. Network
 labels default to `mainnet` (left) and `testnet` (right). Always exits `0`. See
 [deployment.md](deployment.md#cross-network-comparison).
 
-### `verify artifact <WASM> --contract <ID> --rpc-fixture <FILE> [--network <NET>]`
+### `verify artifact <WASM> --contract <ID> [--rpc-fixture <FILE>] [--rpc-url <URL>] [--network <NET>]`
 
-Compares the local artifact hash against the deployed executable hash.
+Compares the local artifact hash against the deployed executable hash. Transport
+selection matches `deployment inspect`: a fixture wins when given; otherwise a
+`--features live` build uses `--rpc-url`, configured `rpc.endpoint`, or the
+network default, and a default build fails with a usage error (exit `2`).
 
 - `MATCH` exits `0`.
 - `MISMATCH` exits `7`.
@@ -146,9 +158,12 @@ prints tab-separated columns; `--quiet` omits the heading and summary line.
 registry used by `inspect --security`, configuration validation, and
 suppressions. See [security.md](security.md#rules).
 
-`verify interface` also accepts `--dump-interface <FILE>` (with optional
-`--force` to replace an existing file) to save the fetched deployed canonical
-interface JSON; see [verification.md](verification.md#dumping-the-deployed-interface).
+`verify interface <WASM> --contract <ID> [--rpc-fixture <FILE>] [--rpc-url <URL>] [--network <NET>]`
+compares the local interface against the deployed interface using the same
+fixture-or-live transport selection as `verify artifact`. It also accepts
+`--dump-interface <FILE>` (with optional `--force` to replace an existing file)
+to save the fetched deployed canonical interface JSON; see
+[verification.md](verification.md#dumping-the-deployed-interface).
 
 ### `verify metadata <FILE>` and `verify compare <LEFT> <RIGHT>`
 
@@ -200,7 +215,9 @@ built-in defaults.
 
 ### `doctor`
 
-Prints capabilities, schema version, networks, and the RPC transport status.
+Prints capabilities, schema version, networks, and the RPC transport capability
+of the running build (`fixture/mock only` without the `live` feature; fixture
+and live HTTP transport with `--features live`).
 
 ### `schema <KIND>` and `schema --list`
 

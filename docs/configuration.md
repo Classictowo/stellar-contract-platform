@@ -168,7 +168,7 @@ window_secs = 60
 | `api.security_headers` | Defensive response headers. Defaults are enabled: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`. `enabled: false` disables all of them, `disabled` omits named defaults, and `headers` adds or overrides headers from the allowed defensive set (`X-Content-Type-Options`, `Referrer-Policy`, `Cache-Control`, `X-Frame-Options`, `Content-Security-Policy`, `Permissions-Policy`, `Strict-Transport-Security`, `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy`). |
 | `audit.enabled` | Rule allow-list for `inspect --security`; defaults to every non-experimental rule. |
 | `audit.severity` | Per-rule `WARN`/`ERROR` overrides for `inspect --security`. |
-| `rpc.endpoint` | Default endpoint for `deployment inspect` when neither `--rpc-url` nor a profile overrides it. Validated and recorded; live transport is future work. |
+| `rpc.endpoint` | Default endpoint for `deployment inspect`, `verify artifact`, `verify interface`, and `events` live RPC when neither `--rpc-url` nor a profile overrides it (requires a CLI built with `--features live`; otherwise fixtures are required). |
 | `rpc.connect_timeout_secs` | Connect timeout for RPC requests; defaults to 10 seconds. Zero is rejected. |
 | `rpc.read_timeout_secs` | Read timeout for RPC response headers and body; defaults to 30 seconds. Zero is rejected. |
 | `profiles.<network>.endpoint` | Endpoint override when that profile is selected. |
@@ -229,5 +229,9 @@ For individual rule settings, pass a separate policy document to
 
 ## Not included
 
-`rpc.endpoint` is recorded and validated; the shipped verify/deployment commands
-still read deployed state only through RPC fixtures.
+Default CLI builds are offline and read deployed state only through RPC
+fixtures. Rebuilding `observatory-cli` with `--features live` enables the live
+HTTPS transport: `--rpc-url` wins over the selected profile/config
+`rpc.endpoint`, then the resolved network default is used when neither is set.
+Endpoint validation and the SSRF policy still apply before any request, and
+`verify batch` remains fixture-backed.

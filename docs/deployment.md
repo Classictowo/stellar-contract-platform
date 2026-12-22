@@ -20,12 +20,16 @@ types.
 ## Transports
 
 The core does not hard-code a provider. Deployment uses the `Transport`
-abstraction. This build ships a deterministic **fixture transport** in the CLI;
-the library also provides an opt-in live HTTPS transport.
+abstraction. The CLI supports a deterministic **fixture transport** and an
+opt-in **live HTTPS transport** (compiled with `--features live`).
 
 ```bash
 stellar-contract-platform deployment inspect C... \
   --rpc-fixture rpc.json --network testnet
+
+# With a CLI built using --features live:
+stellar-contract-platform deployment inspect C... \
+  --rpc-url https://soroban-testnet.stellar.org --network testnet
 ```
 
 ### Live HTTPS transport
@@ -45,9 +49,31 @@ proxies, applies a 30-second request timeout, and caps a response body at 8 MiB;
 `with_limits` overrides both limits. Failures are reported as typed RPC errors
 that name the endpoint host, without echoing the URL or credentials.
 
-The CLI does not switch to the live transport in this build; commands continue
-to require a fixture. Wiring the transport into `deployment` and `verify` is
-tracked separately.
+### Using the live transport from the CLI
+
+The CLI exposes the `live` feature, which forwards to `observatory-rpc/live`
+and is **off by default**. Build or install with it to enable live commands:
+
+```bash
+cargo build -p observatory-cli --features live
+```
+
+`deployment inspect`, `verify artifact`, `verify interface`, and `events rpc`
+select the transport in this order:
+
+1. `--rpc-fixture <FILE>` when supplied (fixture behavior is unchanged).
+2. `--rpc-url <URL>` when supplied.
+3. The configured `rpc.endpoint` (including profile overrides and
+   `OBSERVATORY_RPC_ENDPOINT`).
+4. The default RPC URL for the resolved `--network` / `project.network`.
+
+Endpoint validation runs on every live selection, and the live transport
+applies the SSRF policy before any HTTP request. Configured connect/read
+timeouts and `rpc.max_response_bytes` are passed to `HttpTransport`.
+Without the `live` feature, omitting `--rpc-fixture` fails with a usage error
+(exit `2`) that names `--rpc-fixture` and `--features live`; it never makes a
+network request. Fixture tests stay offline and the default build remains
+mock-only.
 
 ## Endpoint validation and trust
 
@@ -365,4 +391,5 @@ The reusable types and functions live in `observatory_deployment`:
 - Only WASM-backed instances expose a hash; Stellar-asset contracts report no
   hash.
 - Caching is opt-in and in-memory only; see the cache policy above.
-- A live provider means a network call; keep such use out of unit tests.
+- A live provider means a network call; keep such use out of unit tests and
+  behind the CLI `live` feature. `verify batch` remains fixture-backed.

@@ -28,7 +28,7 @@ use observatory_deployment::{
 use observatory_diff::{diff, Severity};
 use observatory_interface::ContractInterface;
 use observatory_output::{report, ErrorReport};
-use observatory_rpc::{Endpoint, MockTransport, RpcClient};
+use observatory_rpc::{Endpoint, MockTransport, RpcClient, Transport};
 use observatory_verify::VerificationStatus;
 use serde::Serialize;
 
@@ -99,11 +99,11 @@ enum Command {
         #[arg(long, value_name = "TYPE")]
         r#type: Option<String>,
     },
-    /// Analyze contract events from a JSON fixture or a mock `getEvents` RPC page.
+    /// Analyze contract events from a JSON fixture, mock `getEvents` page, or live RPC.
     Events {
         /// Path to an event fixture JSON file.
         file: Option<PathBuf>,
-        /// Path to a mock `getEvents` RPC fixture (offline, opt-in).
+        /// Path to a mock `getEvents` RPC fixture (offline; overrides live RPC).
         #[arg(long, value_name = "PATH", conflicts_with = "file")]
         rpc_fixture: Option<PathBuf>,
         /// Filter by contract id.
@@ -124,6 +124,12 @@ enum Command {
         /// Limit the number of returned events.
         #[arg(long)]
         limit: Option<usize>,
+        /// RPC endpoint URL for live `getEvents` (requires the `live` feature).
+        #[arg(long, value_name = "URL")]
+        rpc_url: Option<String>,
+        /// Network label used to select the default RPC URL when `--rpc-url` is omitted.
+        #[arg(long)]
+        network: Option<String>,
     },
     /// Diff two contract interfaces.
     Diff {
@@ -153,7 +159,7 @@ enum Command {
         /// Path to a `.wasm` file, or `-` to read from stdin.
         wasm: PathBuf,
     },
-    /// Inspect a deployed contract using a mocked RPC fixture.
+    /// Inspect a deployed contract using an RPC fixture or live endpoint.
     #[command(subcommand)]
     Deployment(DeploymentCommand),
     /// Verify a local artifact against a deployment, or compare build metadata.
@@ -211,12 +217,12 @@ enum DeploymentCommand {
         contract: String,
         /// JSON fixture mapping RPC method to result.
         #[arg(long)]
-        rpc_fixture: PathBuf,
+        rpc_fixture: Option<PathBuf>,
         /// Network label (defaults to the project config, then `testnet`).
         #[arg(long)]
         network: Option<String>,
-        /// RPC endpoint URL (recorded only in this build).
-        #[arg(long)]
+        /// RPC endpoint URL for the live transport (or use configured `rpc.endpoint`).
+        #[arg(long, value_name = "URL")]
         rpc_url: Option<String>,
     },
     /// Compare one contract across two networks or local artifacts.
@@ -261,10 +267,13 @@ enum VerifyCommand {
         contract: String,
         /// JSON fixture mapping RPC method to result.
         #[arg(long)]
-        rpc_fixture: PathBuf,
+        rpc_fixture: Option<PathBuf>,
         /// Network label (defaults to the project config, then `testnet`).
         #[arg(long)]
         network: Option<String>,
+        /// RPC endpoint URL for the live transport (or use configured `rpc.endpoint`).
+        #[arg(long, value_name = "URL")]
+        rpc_url: Option<String>,
     },
     /// Compare the local interface against the deployed contract's interface.
     Interface {
@@ -275,10 +284,13 @@ enum VerifyCommand {
         contract: String,
         /// JSON fixture mapping RPC method to result.
         #[arg(long)]
-        rpc_fixture: PathBuf,
+        rpc_fixture: Option<PathBuf>,
         /// Network label (defaults to the project config, then `testnet`).
         #[arg(long)]
         network: Option<String>,
+        /// RPC endpoint URL for the live transport (or use configured `rpc.endpoint`).
+        #[arg(long, value_name = "URL")]
+        rpc_url: Option<String>,
         /// Save the fetched deployed canonical interface JSON to FILE.
         #[arg(long, value_name = "FILE")]
         dump_interface: Option<PathBuf>,
@@ -798,22 +810,29 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             from_ledger,
             to_ledger,
             limit,
+            rpc_url,
+            network,
         } => {
             let events = match (file, rpc_fixture) {
                 (Some(file), None) => {
                     let text = read_text(file)?;
                     observatory_events::parse_events_str(&text)?
                 }
-                (None, Some(fixture)) => fetch_rpc_events(fixture, *limit)?,
                 (Some(_), Some(_)) => {
                     return Err(observatory_core::ObservatoryError::invalid(
                         "events accepts either a fixture file or --rpc-fixture, not both",
                     ));
                 }
-                (None, None) => {
-                    return Err(observatory_core::ObservatoryError::invalid(
-                        "events requires a fixture file or --rpc-fixture",
-                    ));
+                (None, fixture) => {
+                    let network = resolve_network(&project, network);
+                    let client = rpc_client(
+                        &project,
+                        cli.profile.as_deref(),
+                        fixture.as_deref(),
+                        rpc_url.as_deref(),
+                        &network,
+                    )?;
+                    fetch_rpc_events(&client, *limit)?
                 }
             };
             let topic = topic
@@ -918,15 +937,15 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             network,
             rpc_url,
         }) => {
-            let client = fixture_client(rpc_fixture)?;
             let network = resolve_network(&project, network);
             let _ = network.parse::<Network>()?;
-            let endpoint = rpc_url
-                .as_deref()
-                .or(project.rpc_endpoint_for(cli.profile.as_deref())?);
-            if let Some(url) = endpoint {
-                let _ = Endpoint::parse(url)?;
-            }
+            let client = rpc_client(
+                &project,
+                cli.profile.as_deref(),
+                rpc_fixture.as_deref(),
+                rpc_url.as_deref(),
+                &network,
+            )?;
             let info = observatory_deployment::inspect_with_executable_check(&client, contract)?;
             emit(format, cli.compact, "deployment", &info, || {
                 print_deployment(&info)
@@ -984,11 +1003,18 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             contract,
             rpc_fixture,
             network,
+            rpc_url,
         }) => {
             let failures = verification_failure_policy(&project)?;
             let bytes = load_wasm_input(wasm)?;
-            let client = fixture_client(rpc_fixture)?;
             let network = resolve_network(&project, network);
+            let client = rpc_client(
+                &project,
+                cli.profile.as_deref(),
+                rpc_fixture.as_deref(),
+                rpc_url.as_deref(),
+                &network,
+            )?;
             let result =
                 observatory_verify::verify_local_vs_deployed(&bytes, &client, contract, &network)?;
             emit(format, cli.compact, "verify", &result, || {
@@ -1001,13 +1027,20 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             contract,
             rpc_fixture,
             network,
+            rpc_url,
             dump_interface,
             force,
         }) => {
             let failures = verification_failure_policy(&project)?;
             let bytes = load_wasm_input(wasm)?;
-            let client = fixture_client(rpc_fixture)?;
             let network = resolve_network(&project, network);
+            let client = rpc_client(
+                &project,
+                cli.profile.as_deref(),
+                rpc_fixture.as_deref(),
+                rpc_url.as_deref(),
+                &network,
+            )?;
             let (result, deployed_interface) =
                 observatory_verify::verify_interface_with_deployed_code(
                     &bytes, &client, contract, &network,
@@ -1364,7 +1397,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                     "inspect", "spec", "events", "diff", "compat",
                     "fingerprint", "deployment", "verify", "repro", "doctor"
                 ],
-                "rpc_transport": "fixture/mock only (no live HTTP transport yet)",
+                "rpc_transport": rpc_transport_description(),
                 "networks": networks,
             });
             emit(format, cli.compact, "doctor", &payload, || {
@@ -1469,18 +1502,101 @@ fn load_interface(path: &Path) -> Result<ContractInterface> {
     ContractInterface::from_wasm(&bytes)
 }
 
-fn fixture_client(path: &Path) -> Result<RpcClient<MockTransport>> {
+fn rpc_transport_description() -> &'static str {
+    #[cfg(feature = "live")]
+    {
+        "fixture/mock and live HTTP transport (live enabled via --features live)"
+    }
+    #[cfg(not(feature = "live"))]
+    {
+        "fixture/mock only (live HTTP transport disabled at build time; enable with --features live)"
+    }
+}
+
+enum CliTransport {
+    Fixture(MockTransport),
+    #[cfg(feature = "live")]
+    Live(observatory_rpc::HttpTransport),
+}
+
+impl Transport for CliTransport {
+    fn send(&self, request: &serde_json::Value) -> Result<serde_json::Value> {
+        match self {
+            CliTransport::Fixture(transport) => transport.send(request),
+            #[cfg(feature = "live")]
+            CliTransport::Live(transport) => transport.send(request),
+        }
+    }
+}
+
+fn fixture_client(path: &Path) -> Result<RpcClient<CliTransport>> {
     let value = read_json(path)?;
     let transport = MockTransport::from_json(&value)?;
     let endpoint = Endpoint::parse("https://fixture.invalid")?;
-    Ok(RpcClient::new(endpoint, transport))
+    Ok(RpcClient::new(endpoint, CliTransport::Fixture(transport)))
 }
 
-fn fetch_rpc_events(
-    path: &Path,
+fn rpc_client(
+    project: &observatory_platform::ProjectConfig,
+    profile: Option<&str>,
+    fixture: Option<&Path>,
+    rpc_url: Option<&str>,
+    network: &str,
+) -> Result<RpcClient<CliTransport>> {
+    if let Some(url) = rpc_url {
+        let _ = Endpoint::parse(url)?;
+    }
+    if let Some(path) = fixture {
+        return fixture_client(path);
+    }
+    rpc_client_live(project, profile, rpc_url, network)
+}
+
+#[cfg(feature = "live")]
+fn rpc_client_live(
+    project: &observatory_platform::ProjectConfig,
+    profile: Option<&str>,
+    rpc_url: Option<&str>,
+    network: &str,
+) -> Result<RpcClient<CliTransport>> {
+    let endpoint = if let Some(url) = rpc_url {
+        Endpoint::parse(url)?
+    } else if let Some(url) = project.rpc_endpoint_for(profile)? {
+        Endpoint::parse(url)?
+    } else {
+        let network: Network = network.parse()?;
+        Endpoint::parse(network.default_rpc_url())?
+    };
+    let policy = if endpoint.is_loopback() {
+        observatory_rpc::SsrfPolicy::local()
+    } else {
+        observatory_rpc::SsrfPolicy::strict()
+    };
+    endpoint.validate_ssrf(&policy)?;
+    let transport = observatory_rpc::HttpTransport::with_timeouts(
+        endpoint.clone(),
+        project.rpc_timeouts()?,
+        project.rpc_max_response_bytes()?,
+    )?;
+    Ok(RpcClient::new(endpoint, CliTransport::Live(transport)))
+}
+
+#[cfg(not(feature = "live"))]
+fn rpc_client_live(
+    _project: &observatory_platform::ProjectConfig,
+    _profile: Option<&str>,
+    _rpc_url: Option<&str>,
+    _network: &str,
+) -> Result<RpcClient<CliTransport>> {
+    Err(ObservatoryError::invalid(
+        "live RPC transport is not enabled in this build; pass --rpc-fixture <FILE>, or rebuild with `--features live` to use --rpc-url/--network",
+    ))
+}
+
+fn fetch_rpc_events<T: Transport>(
+    client: &RpcClient<T>,
     limit: Option<usize>,
 ) -> Result<Vec<observatory_events::EventRecord>> {
-    let client = fixture_client(path)?;
     let page_limit = limit.unwrap_or(100).clamp(1, 1000);
     let mut events = Vec::new();
     let mut cursor: Option<String> = None;

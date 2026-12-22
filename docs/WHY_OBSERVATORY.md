@@ -59,7 +59,8 @@ breaking, and is this the artifact I think it is?*
 
 ## Honest limitations
 
-- No live RPC transport; deployment/verification are fixture-backed today.
+- Live RPC is opt-in at build time (`--features live`); default builds remain
+  fixture-backed.
 - Verification is hash-based, not source-reproducible rebuild verification.
 - No persistence; API keys and configuration are in-memory.
 - The HTTP adapter is local/test grade.

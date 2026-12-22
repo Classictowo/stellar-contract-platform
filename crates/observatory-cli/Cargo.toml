@@ -14,6 +14,11 @@ categories.workspace = true
 name = "stellar-contract-platform"
 path = "src/main.rs"
 
+[features]
+default = []
+# Enables the live HTTPS RPC transport used by deployment, verify, and events.
+live = ["observatory-rpc/live"]
+
 [dependencies]
 observatory-core.workspace = true
 observatory-wasm.workspace = true
