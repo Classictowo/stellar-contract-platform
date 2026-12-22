@@ -365,12 +365,18 @@ export interface ApiKeyRecord {
   scopes?: Permission[] | null;
   label: string;
   revoked: boolean;
+  /** Last successful authentication timestamp in epoch seconds. */
+  last_used_at?: number | null;
+  /** Optional expiry timestamp in epoch seconds. */
+  expires_at?: number | null;
 }
 
 export interface CreateKeyRequest {
   role: Role;
   scopes?: Permission[];
   label: string;
+  /** Optional expiry timestamp in epoch seconds. */
+  expires_at?: number;
 }
 
 /** Returned once at key creation; `plaintext` is never retrievable again. */
@@ -381,6 +387,29 @@ export interface ApiKeyCreated {
   label: string;
   plaintext: string;
   note: string;
+  last_used_at?: number | null;
+  expires_at?: number | null;
+}
+
+/** Returned once when a key is rotated; `plaintext` is never retrievable again. */
+export interface RotatedApiKey {
+  id: string;
+  role: Role;
+  scopes: Permission[] | null;
+  label: string;
+  plaintext: string;
+  replaces: string;
+  grace_secs?: number | null;
+  note: string;
+}
+
+/** The authenticated caller's key metadata and effective permissions. */
+export interface Principal {
+  key_id: string;
+  label: string | null;
+  role: Role;
+  scopes: Permission[] | null;
+  granted_permissions: Permission[];
 }
 
 export interface ApiKeyRevoked {

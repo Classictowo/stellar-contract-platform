@@ -14,6 +14,7 @@ export const API_ERROR_CODES = [
   "verification",
   "internal",
   "unauthorized",
+  "key_expired",
   "forbidden",
   "bad_request",
   "not_found",
@@ -82,6 +83,28 @@ export class TransportError extends ObservatoryError {}
 
 /** The response was not the expected JSON shape. */
 export class DecodeError extends ObservatoryError {}
+
+/** The response body exceeded the configured size limit. */
+export class ResponseTooLargeError extends ObservatoryError {
+  readonly limit: number;
+
+  constructor(limit: number) {
+    super(`response exceeded the ${limit} byte limit`);
+    this.limit = limit;
+  }
+}
+
+/** The artifact exceeded the engine size limit before encoding. */
+export class RequestTooLargeError extends ObservatoryError {
+  readonly size: number;
+  readonly limit: number;
+
+  constructor(size: number, limit: number) {
+    super(`artifact is ${size} bytes, exceeding the ${limit} byte limit`);
+    this.size = size;
+    this.limit = limit;
+  }
+}
 
 /** The client configuration is invalid. */
 export class ConfigError extends ObservatoryError {}

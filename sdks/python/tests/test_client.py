@@ -27,6 +27,8 @@ if str(SRC) not in sys.path:
 
 from observatory_client import (  # noqa: E402
     ApiError,
+    ApiKeyCreated,
+    ApiKeyRotated,
     ConfigError,
     CreateJobRequest,
     CreateKeyRequest,
@@ -35,6 +37,7 @@ from observatory_client import (  # noqa: E402
     ObservatoryClient,
     TimeoutError,
     UpdateWebhookRequest,
+    generate_idempotency_key,
 )
 
 
@@ -206,13 +209,19 @@ class ClientUnitTests(unittest.TestCase):
         def handler(request: Dict[str, Any]) -> Tuple[int, Dict[str, str], str]:
             return responses.pop(0)
 
+        delays: List[float] = []
         with MockServer(handler) as mock:
             client = ObservatoryClient(
-                mock.url, max_retries=2, backoff_factor=0.001, timeout=5.0
+                mock.url,
+                max_retries=2,
+                backoff_factor=0.001,
+                timeout=5.0,
+                sleeper=delays.append,
             )
             health = client.health()
         self.assertEqual(health.status, "ok")
         self.assertEqual(len(mock.requests), 3)
+        self.assertEqual(len(delays), 2)
 
     def test_exhausted_retries_raise_last_api_error(self) -> None:
         def handler(request: Dict[str, Any]) -> Tuple[int, Dict[str, str], str]:
@@ -222,15 +231,21 @@ class ClientUnitTests(unittest.TestCase):
                 json.dumps({"code": "internal", "message": "busy"}),
             )
 
+        delays: List[float] = []
         with MockServer(handler) as mock:
             client = ObservatoryClient(
-                mock.url, max_retries=1, backoff_factor=0.001, timeout=5.0
+                mock.url,
+                max_retries=1,
+                backoff_factor=0.001,
+                timeout=5.0,
+                sleeper=delays.append,
             )
             with self.assertRaises(ApiError) as caught:
                 client.health()
         self.assertEqual(caught.exception.status, 503)
         self.assertEqual(caught.exception.code, "internal")
         self.assertEqual(len(mock.requests), 2)
+        self.assertEqual(len(delays), 1)
 
     def test_non_retryable_errors_are_not_retried(self) -> None:
         def handler(request: Dict[str, Any]) -> Tuple[int, Dict[str, str], str]:
@@ -355,6 +370,202 @@ class ClientUnitTests(unittest.TestCase):
             UpdateWebhookRequest(active=False).to_dict(), {"active": False}
         )
 
+    def test_mutating_requests_retry_only_with_idempotency_key(self) -> None:
+        hook = {
+            "id": "hook-1",
+            "url": "https://example.com/hook",
+            "events": ["analysis_completed"],
+            "active": True,
+            "secret": "whsec_secret",
+        }
+
+        def failing_handler(
+            request: Dict[str, Any],
+        ) -> Tuple[int, Dict[str, str], str]:
+            return (
+                503,
+                {"Content-Type": "application/json"},
+                json.dumps({"code": "internal", "message": "busy"}),
+            )
+
+        delays: List[float] = []
+        with MockServer(failing_handler) as mock:
+            client = ObservatoryClient(
+                mock.url, max_retries=2, sleeper=delays.append
+            )
+            with self.assertRaises(ApiError):
+                client.create_webhook(
+                    CreateWebhookRequest(
+                        url="https://example.com/hook",
+                        events=["analysis_completed"],
+                    )
+                )
+        self.assertEqual(len(mock.requests), 1)
+        self.assertEqual(delays, [])
+
+        responses = [
+            (
+                503,
+                {"Content-Type": "application/json"},
+                json.dumps({"code": "internal", "message": "busy"}),
+            ),
+            (
+                200,
+                {"Content-Type": "application/json"},
+                envelope("webhook", hook),
+            ),
+        ]
+
+        def handler(request: Dict[str, Any]) -> Tuple[int, Dict[str, str], str]:
+            return responses.pop(0)
+
+        with MockServer(handler) as mock:
+            client = ObservatoryClient(
+                mock.url, max_retries=2, sleeper=delays.append
+            )
+            created = client.create_webhook(
+                CreateWebhookRequest(
+                    url="https://example.com/hook",
+                    events=["analysis_completed"],
+                ),
+                idempotency_key="hook-key-1",
+            )
+        self.assertEqual(created.secret, "whsec_secret")
+        self.assertEqual(len(mock.requests), 2)
+        self.assertEqual(
+            [request["headers"].get("idempotency-key") for request in mock.requests],
+            ["hook-key-1", "hook-key-1"],
+        )
+        self.assertEqual(len(delays), 1)
+
+    def test_inspect_retries_and_caps_retry_after_by_max_delay(self) -> None:
+        responses = [
+            (
+                429,
+                {"Retry-After": "120", "Content-Type": "application/json"},
+                json.dumps({"code": "rate_limited", "message": "slow down"}),
+            ),
+            (
+                503,
+                {"Content-Type": "application/json"},
+                json.dumps({"code": "internal", "message": "busy"}),
+            ),
+            (
+                200,
+                {"Content-Type": "application/json"},
+                envelope(
+                    "inspect",
+                    {"wasm": WASM_REPORT, "interface": None, "audit": None},
+                ),
+            ),
+        ]
+
+        def handler(request: Dict[str, Any]) -> Tuple[int, Dict[str, str], str]:
+            return responses.pop(0)
+
+        delays: List[float] = []
+        with MockServer(handler) as mock:
+            client = ObservatoryClient(
+                mock.url,
+                max_retries=2,
+                backoff_factor=0.5,
+                max_delay=3.0,
+                sleeper=delays.append,
+            )
+            report = client.inspect(b"\x00asm")
+        self.assertEqual(report.wasm.artifact_sha256, "a" * 64)
+        self.assertEqual(len(mock.requests), 3)
+        self.assertEqual(delays, [3.0, 1.0])
+
+    def test_retryable_statuses_override_and_retry_non_idempotent(self) -> None:
+        responses = [
+            (
+                418,
+                {"Content-Type": "application/json"},
+                json.dumps({"code": "custom_code", "message": "teapot"}),
+            ),
+            (
+                200,
+                {"Content-Type": "application/json"},
+                envelope("health", {"status": "ok"}),
+            ),
+        ]
+
+        def handler(request: Dict[str, Any]) -> Tuple[int, Dict[str, str], str]:
+            return responses.pop(0)
+
+        delays: List[float] = []
+        with MockServer(handler) as mock:
+            client = ObservatoryClient(
+                mock.url,
+                max_retries=1,
+                retryable_statuses=[418],
+                sleeper=delays.append,
+            )
+            self.assertEqual(client.health().status, "ok")
+        self.assertEqual(len(mock.requests), 2)
+
+        def failing(request: Dict[str, Any]) -> Tuple[int, Dict[str, str], str]:
+            return (
+                503,
+                {"Content-Type": "application/json"},
+                json.dumps({"code": "internal", "message": "busy"}),
+            )
+
+        with MockServer(failing) as mock:
+            client = ObservatoryClient(
+                mock.url,
+                max_retries=1,
+                retry_non_idempotent=True,
+                sleeper=delays.append,
+            )
+            with self.assertRaises(ApiError):
+                client.create_webhook(
+                    CreateWebhookRequest(
+                        url="https://example.com/hook",
+                        events=["analysis_completed"],
+                    )
+                )
+        self.assertEqual(len(mock.requests), 2)
+
+    def test_generate_idempotency_key_is_unique_and_non_empty(self) -> None:
+        first = generate_idempotency_key()
+        second = generate_idempotency_key()
+        self.assertTrue(first)
+        self.assertTrue(second)
+        self.assertNotEqual(first, second)
+        self.assertLessEqual(len(first.encode("utf-8")), 255)
+
+    def test_key_models_redact_plaintext_from_repr(self) -> None:
+        created = ApiKeyCreated.from_dict(
+            {
+                "id": "key-1",
+                "role": "viewer",
+                "scopes": None,
+                "label": "ci",
+                "plaintext": "sco_super_secret",
+                "note": "shown once",
+                "expires_at": 123,
+                "last_used_at": 100,
+            }
+        )
+        self.assertEqual(created.expires_at, 123)
+        self.assertEqual(created.last_used_at, 100)
+        self.assertNotIn("sco_super_secret", repr(created))
+        rotated = ApiKeyRotated.from_dict(
+            {
+                "id": "key-2",
+                "role": "viewer",
+                "scopes": None,
+                "label": "ci",
+                "plaintext": "sco_rotated_secret",
+                "replaces": "key-1",
+                "grace_secs": 60,
+                "note": "shown once",
+            }
+        )
+        self.assertNotIn("sco_rotated_secret", repr(rotated))
+
     def test_rejects_invalid_configuration(self) -> None:
         with self.assertRaises(ConfigError):
             ObservatoryClient("ftp://example.com")
@@ -366,6 +577,15 @@ class ClientUnitTests(unittest.TestCase):
             ObservatoryClient("http://127.0.0.1:1", backoff_factor=-1)
         with self.assertRaises(ConfigError):
             ObservatoryClient("http://127.0.0.1:1").inspect("not bytes")  # type: ignore[arg-type]
+        with self.assertRaises(ConfigError):
+            ObservatoryClient("http://127.0.0.1:1", max_delay=-1)
+        with self.assertRaises(ConfigError):
+            ObservatoryClient("http://127.0.0.1:1", sleeper="nope")  # type: ignore[arg-type]
+        with self.assertRaises(ConfigError):
+            ObservatoryClient("http://127.0.0.1:1").create_webhook(
+                {"url": "https://example.com/hook", "events": []},
+                idempotency_key="",
+            )
 
 
 def _cli_binary() -> Path | None:
@@ -545,15 +765,35 @@ class LiveApiTests(unittest.TestCase):
     def test_management_endpoints(self) -> None:
         admin = self.client(self.admin_key, max_retries=0)
 
+        expires_at = int(time.time()) + 3600
         created_key = admin.create_key(
-            CreateKeyRequest(role="viewer", label="python-sdk-live")
+            CreateKeyRequest(
+                role="viewer", label="python-sdk-live", expires_at=expires_at
+            )
         )
         self.assertTrue(created_key.plaintext.startswith("sco_"))
+        self.assertEqual(created_key.expires_at, expires_at)
+        self.assertNotIn(created_key.plaintext, repr(created_key))
         keys = admin.list_keys(limit=50)
-        self.assertTrue(any(record.id == created_key.id for record in keys.items))
+        self.assertTrue(
+            any(
+                record.id == created_key.id and record.expires_at == expires_at
+                for record in keys.items
+            )
+        )
+        rotated = admin.rotate_key(created_key.id, grace_secs=60)
+        self.assertEqual(rotated.replaces, created_key.id)
+        self.assertEqual(rotated.grace_secs, 60)
+        self.assertTrue(rotated.plaintext.startswith("sco_"))
+        self.assertNotIn(rotated.plaintext, repr(rotated))
+        me = admin.me()
+        self.assertEqual(me.role, "admin")
+        self.assertIn("manage_keys", me.granted_permissions)
         revoked = admin.revoke_key(created_key.id)
         self.assertEqual(revoked.id, created_key.id)
         self.assertTrue(revoked.revoked)
+        revoked_new = admin.revoke_key(rotated.id)
+        self.assertTrue(revoked_new.revoked)
 
         hook = admin.create_webhook(
             CreateWebhookRequest(

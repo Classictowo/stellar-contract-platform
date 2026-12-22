@@ -36,9 +36,16 @@ fn main() -> Result<(), ClientError> {
 
 Methods: `health`, `readiness`, `version`, `inspect`, `spec`, `diff`,
 `compatibility`, `fingerprint`, `security`, `events`, `create_job`, `list_jobs`,
-`get_job`, `cancel_job`, `create_key`, `list_keys`, `revoke_key`,
-`create_webhook`, `list_webhooks`, `get_webhook`, `update_webhook`,
+`get_job`, `cancel_job`, `create_key`, `list_keys`, `revoke_key`, `rotate_key`,
+`me`, `create_webhook`, `list_webhooks`, `get_webhook`, `update_webhook`,
 `delete_webhook`, and `audit_events`.
+
+Keys support optional `expires_at` on creation and expose optional `expires_at`
+and `last_used_at` metadata. `rotate_key(id, grace_secs)` returns a
+`RotatedApiKey` with the replacement plaintext (redacted from `Debug`), and
+`me()` returns the authenticated `Principal` with its granted permissions.
+
+Error codes match the API catalog, including `KeyExpired` (`key_expired`).
 
 - **New endpoints**: request and response models mirror the API DTOs
   (`EventsRequest`, `CreateJobRequest`, `CreateKeyRequest`,
@@ -85,8 +92,10 @@ and round-trip every endpoint; no public network access is required.
 ## Go client
 
 `sdks/go` is a standard-library-only Go module for Go 1.21 and newer. It covers
-health, readiness, version, inspect, spec, diff, compatibility, fingerprint, and
-security endpoints with context-aware methods.
+health, readiness, version, inspect, spec, diff, compatibility, fingerprint,
+security, events, jobs, keys, webhooks, audit events, `Me`, `Verify`, and the
+error catalog with context-aware methods. Go's `ErrorCodes` slice mirrors the
+API catalog including `key_expired`.
 
 ```go
 client, err := observatory.NewClient(observatory.Options{
@@ -105,11 +114,13 @@ if err != nil {
 fmt.Println(report.Wasm.ArtifactSHA256)
 ```
 
-`Options.Timeout` defaults to 30 seconds and `Options.MaxResponseBytes` defaults
-to 8 MiB. Non-2xx responses return a typed `*APIError` carrying `StatusCode`,
-`Code`, and `Message`; malformed responses return `*DecodeError`; oversized
-responses return `*ResponseTooLargeError`. Run `go test ./...` and `go vet ./...`
-from `sdks/go`; see `sdks/go/README.md`.
+`Options.Timeout` defaults to 30 seconds, `Options.MaxResponseBytes` defaults
+to 8 MiB, and `Options.MaxWasmBytes` defaults to 64 MiB (checking artifacts
+before base64 encoding and sending). Non-2xx responses return a typed
+`*APIError` carrying `StatusCode`, `Code`, `Message`, and `RequestID`; malformed
+responses return `*DecodeError`; oversized responses return
+`*ResponseTooLargeError` and oversized artifacts return `*RequestTooLargeError`.
+Run `go test ./...` and `go vet ./...` from `sdks/go`; see `sdks/go/README.md`.
 
 ## TypeScript client
 
@@ -135,13 +146,18 @@ console.log(report.wasm.artifact_sha256);
 const { ObservatoryClient, ApiError } = require("@stellar-observatory/client");
 ```
 
-It exposes the same methods as the Rust client. Timeouts reject with
-`TimeoutError`, caller aborts with `AbortError`, and API failures with a typed
-`ApiError` carrying the stable `code`. Mutating requests accept a caller
+It exposes the same methods as the Rust client, including key expiry/rotation
+(`rotateKey`, `me`). Timeouts reject with `TimeoutError`, caller aborts with
+`AbortError`, and API failures with a typed `ApiError` carrying the stable
+`code` (including `key_expired`). Mutating requests accept a caller
 `idempotencyKey` (sent as `Idempotency-Key`) or `generateIdempotencyKey: true`,
 and opt-in `retry` handles `429`/`5xx`, transport failures, and bounded
-`Retry-After` with the same idempotency key reused across attempts. Models
-mirror `docs/schemas/` and the OpenAPI document. Run the source tests with
+`Retry-After` with the same idempotency key reused across attempts. Responses
+are capped at `maxResponseBytes` (default 8 MiB) with streaming enforcement, and
+artifacts larger than `MAX_WASM_BYTES` (64 MiB) fail with
+`RequestTooLargeError` before encoding; oversized responses raise
+`ResponseTooLargeError`. Models mirror `docs/schemas/` and the OpenAPI
+document. Run the source tests with
 `node --test` (or `npm test`) from `sdks/typescript`; `npm run build` emits both
 module formats and `npm run test:package` runs the packaging smoke tests. See
 `sdks/typescript/README.md`.
@@ -164,10 +180,17 @@ report = client.inspect(wasm, security=True)
 print(report.wasm.artifact_sha256)
 ```
 
-It exposes the same methods as the other clients plus `error_catalog`. Timeouts
-raise `TimeoutError`; transient transport failures and retryable HTTP statuses
-are retried with exponential backoff and `Retry-After`; API failures raise
-`ApiError` carrying the stable `code`. Models mirror `docs/schemas/` and the
-OpenAPI document. Run the tests with `python -m unittest discover -s tests`
+It exposes the same methods as the other clients plus `error_catalog`, key
+expiry/rotation (`rotate_key`, `me`), and `generate_idempotency_key`. Timeouts
+raise `TimeoutError`. By default only idempotent requests (GET/HEAD and
+side-effect-free analysis calls) are retried; mutating requests retry only when
+an `idempotency_key` is supplied (the identical `Idempotency-Key` header is sent
+on every attempt) or `retry_non_idempotent=True` is configured. Retries use
+exponential backoff with injectable `sleeper`, configurable
+`retryable_statuses`, `max_delay` (also capping `Retry-After`), and transient
+transport failures. API failures raise `ApiError` carrying the stable `code`
+(including `key_expired`); unknown codes are preserved verbatim. Plaintext key
+material is omitted from dataclass `repr` output. Models mirror `docs/schemas/`
+and the OpenAPI document. Run the tests with `python -m unittest discover -s tests`
 from `sdks/python`; the live tests start a loopback `api serve` instance and
 are skipped if the CLI binary is not built. See `sdks/python/README.md`.

@@ -8,12 +8,12 @@ from typing import Optional
 # servers are preserved verbatim on ApiError.code.
 BAD_REQUEST = "bad_request"
 UNAUTHORIZED = "unauthorized"
+KEY_EXPIRED = "key_expired"
 FORBIDDEN = "forbidden"
 NOT_FOUND = "not_found"
 METHOD_NOT_ALLOWED = "method_not_allowed"
 UNSUPPORTED_MEDIA_TYPE = "unsupported_media_type"
 NOT_ACCEPTABLE = "not_acceptable"
-UNPROCESSABLE_ENTITY = "unprocessable_entity"
 RATE_LIMITED = "rate_limited"
 INTERNAL = "internal"
 INVALID_INPUT = "invalid_input"
@@ -31,12 +31,12 @@ KNOWN_ERROR_CODES = frozenset(
     {
         BAD_REQUEST,
         UNAUTHORIZED,
+        KEY_EXPIRED,
         FORBIDDEN,
         NOT_FOUND,
         METHOD_NOT_ALLOWED,
         UNSUPPORTED_MEDIA_TYPE,
         NOT_ACCEPTABLE,
-        UNPROCESSABLE_ENTITY,
         RATE_LIMITED,
         INTERNAL,
         INVALID_INPUT,
