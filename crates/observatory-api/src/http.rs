@@ -206,6 +206,49 @@ impl Response {
     }
 }
 
+#[derive(Debug)]
+enum RequestParseError {
+    BadRequest(String),
+    HeaderTooLarge,
+    TooManyHeaders,
+    BodyTooLarge,
+    Io(std::io::Error),
+}
+
+impl RequestParseError {
+    fn status(&self) -> Option<u16> {
+        match self {
+            RequestParseError::BadRequest(_) => Some(400),
+            RequestParseError::HeaderTooLarge | RequestParseError::TooManyHeaders => Some(431),
+            RequestParseError::BodyTooLarge => Some(413),
+            RequestParseError::Io(_) => None,
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            RequestParseError::BadRequest(message) => message.clone(),
+            RequestParseError::HeaderTooLarge => "header line exceeds the configured limit".into(),
+            RequestParseError::TooManyHeaders => "too many headers".into(),
+            RequestParseError::BodyTooLarge => "request body too large".into(),
+            RequestParseError::Io(error) => error.to_string(),
+        }
+    }
+
+    fn into_io(self) -> std::io::Error {
+        match self {
+            RequestParseError::Io(error) => error,
+            other => std::io::Error::new(std::io::ErrorKind::InvalidData, other.message()),
+        }
+    }
+}
+
+impl From<std::io::Error> for RequestParseError {
+    fn from(error: std::io::Error) -> Self {
+        RequestParseError::Io(error)
+    }
+}
+
 /// Parse an HTTP request from a stream using the default limits.
 pub fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
     read_request_with_limits(stream, &HttpLimits::default())
@@ -220,30 +263,48 @@ pub fn read_request_with_limits(
     stream: &mut TcpStream,
     limits: &HttpLimits,
 ) -> std::io::Result<Option<Request>> {
+    parse_request_with_limits(stream, limits).map_err(RequestParseError::into_io)
+}
+
+fn parse_request_with_limits(
+    stream: &mut TcpStream,
+    limits: &HttpLimits,
+) -> Result<Option<Request>, RequestParseError> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     if read_line_limited(
         &mut reader,
         limits.max_request_line_bytes,
         &mut request_line,
+        true,
     )? == 0
     {
         return Ok(None);
     }
     let request_line = request_line.trim_end_matches(['\r', '\n']);
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default().to_ascii_uppercase();
-    let target = parts.next().unwrap_or_default().to_string();
+    let method = parts
+        .next()
+        .filter(|method| !method.is_empty())
+        .ok_or_else(|| RequestParseError::BadRequest("missing request method".into()))?
+        .to_ascii_uppercase();
+    let target = parts
+        .next()
+        .filter(|target| !target.is_empty())
+        .ok_or_else(|| RequestParseError::BadRequest("missing request target".into()))?
+        .to_string();
     let (path, query) = match target.split_once('?') {
         Some((path, query)) => (path.to_string(), Some(query.to_string())),
         None => (target, None),
     };
 
     let mut headers = BTreeMap::new();
+    let mut content_lengths = Vec::new();
+    let mut transfer_encodings = Vec::new();
     let mut count = 0;
     loop {
         let mut line = String::new();
-        if read_line_limited(&mut reader, limits.max_header_line_bytes, &mut line)? == 0 {
+        if read_line_limited(&mut reader, limits.max_header_line_bytes, &mut line, false)? == 0 {
             break;
         }
         let line = line.trim_end_matches(['\r', '\n']);
@@ -252,25 +313,52 @@ pub fn read_request_with_limits(
         }
         count += 1;
         if count > limits.max_headers {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "too many headers",
-            ));
+            return Err(RequestParseError::TooManyHeaders);
         }
         if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if name == "content-length" {
+                content_lengths.push(value.clone());
+            }
+            if name == "transfer-encoding" {
+                transfer_encodings.push(value.clone());
+            }
+            headers.insert(name, value);
+        } else {
+            return Err(RequestParseError::BadRequest(
+                "malformed header line".into(),
+            ));
         }
     }
 
-    let length: usize = headers
-        .get("content-length")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
-    if length > limits.max_body_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "request body too large",
+    for encoding in &transfer_encodings {
+        if !encoding.eq_ignore_ascii_case("identity") {
+            return Err(RequestParseError::BadRequest(
+                "unsupported transfer encoding".into(),
+            ));
+        }
+    }
+    if content_lengths.len() > 1 {
+        return Err(RequestParseError::BadRequest(
+            "duplicate content-length".into(),
         ));
+    }
+    let length = match content_lengths.first() {
+        Some(value) => {
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(RequestParseError::BadRequest(
+                    "invalid content-length".into(),
+                ));
+            }
+            value
+                .parse::<usize>()
+                .map_err(|_| RequestParseError::BadRequest("invalid content-length".into()))?
+        }
+        None => 0,
+    };
+    if length > limits.max_body_bytes {
+        return Err(RequestParseError::BodyTooLarge);
     }
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body)?;
@@ -288,18 +376,19 @@ fn read_line_limited<R: BufRead>(
     reader: &mut R,
     max: usize,
     out: &mut String,
-) -> std::io::Result<usize> {
+    request_line: bool,
+) -> Result<usize, RequestParseError> {
     let mut buffer = Vec::new();
     let read = reader.take(max as u64 + 1).read_until(b'\n', &mut buffer)?;
     if read > max {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "line exceeds the configured limit",
-        ));
+        return Err(if request_line {
+            RequestParseError::BadRequest("request line exceeds the configured limit".into())
+        } else {
+            RequestParseError::HeaderTooLarge
+        });
     }
-    *out = String::from_utf8(buffer).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "line is not valid UTF-8")
-    })?;
+    *out = String::from_utf8(buffer)
+        .map_err(|_| RequestParseError::BadRequest("line is not valid UTF-8".into()))?;
     Ok(read)
 }
 
@@ -334,14 +423,26 @@ pub fn serve_with_limits(listener: TcpListener, api: Arc<Api>, limits: HttpLimit
             let _ = stream.set_write_timeout(Some(limits.write_timeout));
             let peer = stream.peer_addr().ok().map(|addr| addr.ip());
             let now = now_secs();
-            if let Ok(Some(request)) = read_request_with_limits(&mut stream, &limits) {
-                let client_id = match peer {
-                    Some(peer) => resolve_client_ip(peer, &request.headers, &trusted).to_string(),
-                    None => "unknown".to_string(),
-                };
-                let response = api.handle(&request, &client_id, now);
-                let _ = stream.write_all(&response.to_bytes());
-                let _ = stream.flush();
+            match parse_request_with_limits(&mut stream, &limits) {
+                Ok(Some(request)) => {
+                    let client_id = match peer {
+                        Some(peer) => {
+                            resolve_client_ip(peer, &request.headers, &trusted).to_string()
+                        }
+                        None => "unknown".to_string(),
+                    };
+                    let response = api.handle(&request, &client_id, now);
+                    let _ = stream.write_all(&response.to_bytes());
+                    let _ = stream.flush();
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if let Some(status) = error.status() {
+                        let response = Response::empty(status);
+                        let _ = stream.write_all(&response.to_bytes());
+                        let _ = stream.flush();
+                    }
+                }
             }
             active.fetch_sub(1, Ordering::SeqCst);
         });
@@ -369,6 +470,7 @@ fn reason_phrase(status: u16) -> &'static str {
         406 => "Not Acceptable",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
         422 => "Unprocessable Entity",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
@@ -555,6 +657,105 @@ mod tests {
         assert_eq!(
             resolve_client_ip(peer, &headers(None), &trusted_proxies),
             peer
+        );
+    }
+
+    fn parse_raw(raw: &str, limits: &HttpLimits) -> std::io::Result<Option<Request>> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(raw.as_bytes()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        read_request_with_limits(&mut server, limits)
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_invalid_framing() {
+        for raw in [
+            "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5, 5\r\n\r\n{}",
+            "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: nope\r\n\r\n{}",
+        ] {
+            let error = parse_raw(raw, &HttpLimits::default()).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{raw}");
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_body_with_invalid_data() {
+        let limits = HttpLimits {
+            max_body_bytes: 4,
+            ..HttpLimits::default()
+        };
+        let raw = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n12345";
+        let error = parse_raw(raw, &limits).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("too large"));
+    }
+
+    #[test]
+    fn serve_with_limits_returns_wire_status_for_parse_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let api = Arc::new(Api::new(observatory_platform::PlatformConfig {
+            require_auth: false,
+            ..observatory_platform::PlatformConfig::default()
+        }));
+        let limits = HttpLimits {
+            max_request_line_bytes: 64,
+            max_header_line_bytes: 32,
+            max_headers: 2,
+            max_body_bytes: 4,
+            ..HttpLimits::default()
+        };
+        std::thread::spawn(move || serve_with_limits(listener, api, limits));
+
+        let send = |raw: String| -> String {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(raw.as_bytes()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+
+        let long_line = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(100));
+        let response = send(long_line);
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "{response}"
+        );
+        assert!(response.contains("Connection: close"));
+
+        let long_header = format!("GET / HTTP/1.1\r\nX-Long: {}\r\n\r\n", "a".repeat(40));
+        let response = send(long_header);
+        assert!(
+            response.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
+            "{response}"
+        );
+
+        let too_many = "GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n".to_string();
+        let response = send(too_many);
+        assert!(
+            response.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
+            "{response}"
+        );
+
+        let body_too_large = "POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\n12345".to_string();
+        let response = send(body_too_large);
+        assert!(
+            response.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "{response}"
+        );
+
+        let chunked = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_string();
+        let response = send(chunked);
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "{response}"
         );
     }
 

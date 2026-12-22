@@ -214,12 +214,18 @@ pub struct ApiSection {
     /// Optional per-route limits, keyed by API route pattern.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub route_limits: BTreeMap<String, RateLimitSection>,
+    /// Optional per-key limits, keyed by API key id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub key_limits: BTreeMap<String, RateLimitSection>,
     /// Optional CORS policy; an empty allow-list denies every cross-origin call.
     #[serde(default)]
     pub cors: CorsSection,
     /// Optional file path for persistent webhook subscriptions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_store_path: Option<PathBuf>,
+    /// Optional file path for persistent API keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_store_path: Option<PathBuf>,
     /// Reverse proxies whose forwarding headers are trusted.
     #[serde(default)]
     pub trusted_proxies: crate::config::TrustedProxyConfig,
@@ -238,8 +244,10 @@ impl Default for ApiSection {
             require_auth: true,
             rate_limit: None,
             route_limits: BTreeMap::new(),
+            key_limits: BTreeMap::new(),
             cors: CorsSection::default(),
             webhook_store_path: None,
+            key_store_path: None,
             trusted_proxies: crate::config::TrustedProxyConfig::default(),
             security_headers: crate::config::SecurityHeadersConfig::default(),
         }
@@ -396,6 +404,10 @@ pub struct ResolvedApi {
     pub rate_limit: RateLimitConfig,
     /// Effective per-route rate limits.
     pub route_limits: BTreeMap<String, RateLimitConfig>,
+    /// Effective per-key rate limits.
+    pub key_limits: BTreeMap<String, RateLimitConfig>,
+    /// Persistent API key store path, if configured.
+    pub key_store_path: Option<PathBuf>,
     /// Effective CORS policy.
     pub cors: ResolvedCors,
     /// Trusted reverse-proxy CIDR ranges.
@@ -612,6 +624,7 @@ impl ProjectConfig {
         self.security_headers().validate()?;
         self.ci.failure_statuses()?;
         validate_api_route_keys(self.api.route_limits.keys().map(String::as_str))?;
+        crate::config::validate_key_limits(&self.key_limits())?;
         for (name, profile) in &self.profiles {
             validate_profile_name(name)?;
             profile.validate()?;
@@ -768,10 +781,34 @@ impl ProjectConfig {
             .collect()
     }
 
+    /// Resolve per-API-key rate-limit overrides, keyed by key id.
+    #[must_use]
+    pub fn key_limits(&self) -> BTreeMap<String, RateLimitConfig> {
+        self.api
+            .key_limits
+            .iter()
+            .map(|(id, section)| {
+                (
+                    id.clone(),
+                    RateLimitConfig {
+                        limit: section.limit,
+                        window_secs: section.window_secs,
+                    },
+                )
+            })
+            .collect()
+    }
+
     /// Resolve the webhook store file path, if configured.
     #[must_use]
     pub fn webhook_store_path(&self) -> Option<&Path> {
         self.api.webhook_store_path.as_deref()
+    }
+
+    /// Resolve the API key store file path, if configured.
+    #[must_use]
+    pub fn key_store_path(&self) -> Option<&Path> {
+        self.api.key_store_path.as_deref()
     }
 
     /// Resolve the default network label, if configured.
@@ -822,6 +859,8 @@ impl ProjectConfig {
                 require_auth: self.api.require_auth,
                 rate_limit: self.rate_limit(),
                 route_limits: self.route_limits(),
+                key_limits: self.key_limits(),
+                key_store_path: self.key_store_path().map(Path::to_path_buf),
                 cors: ResolvedCors {
                     allowed_origins: cors.allowed_origins,
                     allowed_methods,
@@ -1107,6 +1146,53 @@ mod tests {
             default.rpc.endpoint.as_deref(),
             Some("https://base.example.org")
         );
+    }
+
+    #[test]
+    fn key_limits_and_key_store_path_parse_and_resolve() {
+        let yaml = "api:\n  key_limits:\n    abcdef0123456789:\n      limit: 5\n      window_secs: 60\n  key_store_path: /tmp/keys.json\n";
+        let config = ProjectConfig::parse(yaml, ConfigFormat::Yaml).unwrap();
+        assert_eq!(config.key_limits()["abcdef0123456789"].limit, 5);
+        assert_eq!(config.key_store_path(), Some(Path::new("/tmp/keys.json")));
+        let resolved = config.resolved(None, None).unwrap();
+        assert_eq!(resolved.api.key_limits["abcdef0123456789"].window_secs, 60);
+        assert_eq!(
+            resolved.api.key_store_path.as_deref(),
+            Some(Path::new("/tmp/keys.json"))
+        );
+        let defaults = ProjectConfig::parse("{}", ConfigFormat::Yaml).unwrap();
+        assert!(defaults.key_limits().is_empty());
+        assert_eq!(defaults.key_store_path(), None);
+    }
+
+    #[test]
+    fn invalid_key_limits_are_rejected_with_platform_wording() {
+        let empty_id = ProjectConfig::parse(
+            "api:\n  key_limits:\n    \"\":\n      limit: 1\n      window_secs: 60\n",
+            ConfigFormat::Yaml,
+        )
+        .unwrap_err();
+        assert!(empty_id
+            .to_string()
+            .contains("key_limits entries must have a non-empty API key id"));
+
+        let zero_limit = ProjectConfig::parse(
+            "api:\n  key_limits:\n    abc:\n      limit: 0\n      window_secs: 60\n",
+            ConfigFormat::Yaml,
+        )
+        .unwrap_err();
+        assert!(zero_limit
+            .to_string()
+            .contains("key_limits.abc.limit must be at least 1"));
+
+        let zero_window = ProjectConfig::parse(
+            "api:\n  key_limits:\n    abc:\n      limit: 1\n      window_secs: 0\n",
+            ConfigFormat::Yaml,
+        )
+        .unwrap_err();
+        assert!(zero_window
+            .to_string()
+            .contains("key_limits.abc.window_secs must be at least 1"));
     }
 
     #[test]
