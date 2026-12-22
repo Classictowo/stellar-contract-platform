@@ -129,8 +129,79 @@ def render_findings(command, data, lines):
                 )
             )
         bounded_items(lines, "Compatibility reasons", ("Breaking", "Path", "Reason"), items)
+    elif command == "verify":
+        status = clean(data.get("status", "unknown"), 40)
+        lines.append(f"Verification status: `{status}`.")
+        lines.append("")
+        lines.append("| Field | Value |")
+        lines.append("| --- | --- |")
+        rows = (
+            ("Contract", data.get("contract_id")),
+            ("Network", data.get("network")),
+            ("Local SHA-256", data.get("local_wasm_hash")),
+            ("Deployed SHA-256", data.get("deployed_wasm_hash") or "-"),
+            ("Detail", data.get("detail")),
+        )
+        for label, value in rows:
+            lines.append(table_row(label, value))
     else:
         lines.append("See the step log for the command output.")
+
+
+def render_sarif(document, lines, command):
+    runs = document.get("runs")
+    runs = runs if isinstance(runs, list) else []
+    items = []
+    total = 0
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        results = run.get("results")
+        if not isinstance(results, list):
+            continue
+        for result in results:
+            if not isinstance(result, dict):
+                continue
+            total += 1
+            message = result.get("message")
+            message = message.get("text") if isinstance(message, dict) else message
+            location = "-"
+            locations = result.get("locations")
+            if isinstance(locations, list) and locations and isinstance(locations[0], dict):
+                physical = locations[0].get("physicalLocation")
+                if isinstance(physical, dict):
+                    artifact = physical.get("artifactLocation")
+                    if isinstance(artifact, dict) and artifact.get("uri"):
+                        location = artifact.get("uri")
+            items.append((result.get("level") or "-", result.get("ruleId"), location, message))
+    lines.append(f"SARIF results: {total} across {len(runs)} run(s) for `{clean(command, 40)}`.")
+    lines.append("")
+    bounded_items(lines, "Top SARIF results", ("Level", "Rule", "Location", "Message"), items)
+
+
+def validate_sarif(path):
+    if not path or not os.path.isfile(path):
+        return "SARIF file is missing"
+    try:
+        if os.path.getsize(path) > MAX_REPORT_BYTES:
+            return "SARIF file is too large"
+        with open(path, encoding="utf-8") as handle:
+            document = json.load(handle)
+    except (OSError, ValueError):
+        return "SARIF file is not valid JSON"
+    if not isinstance(document, dict) or document.get("version") != "2.1.0":
+        return "document is not SARIF 2.1.0"
+    runs = document.get("runs")
+    if not isinstance(runs, list) or not runs:
+        return "SARIF document has no runs"
+    for run in runs:
+        if not isinstance(run, dict):
+            return "SARIF run is not an object"
+        if not isinstance(run.get("tool"), dict):
+            return "SARIF run has no tool"
+        if not isinstance(run.get("results"), list):
+            return "SARIF run has no results list"
+    return None
 
 
 def render(command, exit_code, report_path):
@@ -154,6 +225,8 @@ def render(command, exit_code, report_path):
     elif document.get("kind") == "error":
         code = escape_cell(document.get("code", "error"), 60)
         lines.append(f"Error code: `{code}`. Details are in the step log.")
+    elif isinstance(document.get("runs"), list):
+        render_sarif(document, lines, command)
     else:
         data = document.get("data")
         data = data if isinstance(data, dict) else {}
@@ -166,9 +239,17 @@ def main(argv=None):
     parser.add_argument("--command", default="")
     parser.add_argument("--exit-code", type=int, default=1)
     parser.add_argument("--report", default="")
+    parser.add_argument("--validate-sarif", metavar="PATH", default="")
     args = parser.parse_args(argv)
+    if args.validate_sarif:
+        problem = validate_sarif(args.validate_sarif)
+        if problem:
+            sys.stderr.write(f"error: {problem}\n")
+            return 1
+        return 0
     sys.stdout.write(render(args.command, args.exit_code, args.report))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

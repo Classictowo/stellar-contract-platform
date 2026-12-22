@@ -126,29 +126,53 @@ schema changes and the deprecation policy.
 ## GitHub Action
 
 The composite action lives at `.github/actions/observatory`. It installs the CLI
-and runs `inspect`, `diff`, or `compat`, writing a JSON report. It is a
-deterministic analysis helper, not a security audit or certification.
+and runs `inspect`, `diff`, `compat`, or `verify`, writing a JSON report (or a
+SARIF report for `inspect`). It is a deterministic analysis helper, not a
+security audit or certification.
+
+By default the action downloads the prebuilt release asset matching the runner
+OS/architecture for `version` (default `v0.1.0`), verifies its `.sha256`
+checksum, extracts it under `RUNNER_TEMP`, and prepends it to `PATH`. No Rust
+toolchain is needed. Supported release targets are `Linux/X64`,
+`macOS/ARM64`, and `Windows/X64`; unsupported platforms, missing assets, and
+checksum mismatches fail closed. Use `install: git` (with `ref`) to fall back to
+`cargo install --git`, or `path` for a local checkout.
 
 | Input | Default | Meaning |
 | ----- | ------- | ------- |
-| `command` | `inspect` | `inspect`, `diff`, or `compat`. |
-| `wasm` | required | Artifact to inspect, or the updated artifact for `diff`/`compat`. |
+| `command` | `inspect` | `inspect`, `diff`, `compat`, or `verify`. |
+| `wasm` | required | Artifact to inspect, or the updated artifact for `diff`/`compat`/`verify`. |
 | `baseline` | empty | Baseline artifact; required for `diff` and `compat`. |
-| `report` | `observatory-report.json` | Path for the JSON report. |
-| `security` | `false` | Pass `--security` to `inspect`. |
-| `repository` | `Tech-Cred/stellar-contract-platform` | Repository to install the CLI from. |
-| `ref` | `main` | Git ref, tag, or commit to install. |
-| `path` | empty | Local `observatory-cli` crate path; skips the git install. |
+| `report` | `observatory-report.json` | Path for the JSON report; empty and not written when `format` is `sarif`. |
+| `format` | `json` | `json`, or `sarif` for `inspect` with `security: true`. |
+| `sarif` | `observatory-report.sarif` | Path for the SARIF report when `format` is `sarif`. |
+| `security` | `false` | Pass `--security` to `inspect`. Required for `format: sarif`. |
+| `version` | `v0.1.0` | Release tag downloaded when `path` is empty and `install` is `release`. |
+| `install` | `release` | `release` downloads the pinned, checksum-verified binary; `git` runs `cargo install --git`. |
+| `repository` | `Tech-Cred/stellar-contract-platform` | Repository to download the release from, or install from with `install: git`. |
+| `ref` | `main` | Git ref, tag, or commit to install when `install` is `git`. |
+| `path` | empty | Local `observatory-cli` crate path; takes precedence over `install` and `version`. |
 | `policy-file` | empty | Compatibility policy document inside the workspace (`compat` only); forwarded as `--policy-file`. |
 | `failure-threshold` | empty | Compatibility failure threshold `strict`, `lenient`, or `additive` (`compat` only); forwarded as `--policy`. Empty keeps the project/config default. |
+| `contract` | empty | Deployed contract id (`C...` StrKey) for `verify`. |
+| `rpc-fixture` | empty | Offline JSON RPC fixture for `verify`; required until live RPC is wired. |
+| `network` | empty | Network label for `verify`; forwarded as `--network` when set. |
 
-Outputs: `exit-code` (the CLI exit code) and `report` (the written path). A Rust
-toolchain is required; add `dtolnay/rust-toolchain` before the action.
-`policy-file` must exist and resolve inside the workspace before the CLI runs;
-`policy-file` and `failure-threshold` cannot be combined because the policy
-document defines the rules. Supplying a lenient policy document or
-`failure-threshold: lenient` makes the demo's breaking change report
-`compatible` and exit `0`, while the default strict behavior exits `6`.
+Outputs: `exit-code` (the CLI exit code), `report` (the JSON report path, empty
+for SARIF), and `sarif` (the SARIF report path, empty otherwise). `format: sarif`
+runs `inspect --security --format sarif`, validates the SARIF 2.1.0 document, and
+leaves the JSON `report` output empty. `verify` forwards to `verify artifact
+--contract --rpc-fixture --json`; a missing `rpc-fixture` or an unsupported
+command/format combination exits `2` with an `::error::` annotation before the
+CLI runs.
+
+A Rust toolchain is required only for `install: git` or `path`; add
+`dtolnay/rust-toolchain` before the action in those modes. `policy-file` must
+exist and resolve inside the workspace before the CLI runs; `policy-file` and
+`failure-threshold` cannot be combined because the policy document defines the
+rules. Supplying a lenient policy document or `failure-threshold: lenient` makes
+the demo's breaking change report `compatible` and exit `0`, while the default
+strict behavior exits `6`.
 
 When `GITHUB_STEP_SUMMARY` is set (inside GitHub Actions), the action appends a
 bounded Markdown section to the job summary with the command result, exit code,
@@ -167,14 +191,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Inspect the artifact
+      - name: Inspect the artifact (JSON)
         uses: Tech-Cred/stellar-contract-platform/.github/actions/observatory@main
         with:
           command: inspect
           wasm: contract.wasm
           security: "true"
           report: observatory-inspect.json
+      - name: Inspect the artifact (SARIF)
+        uses: Tech-Cred/stellar-contract-platform/.github/actions/observatory@main
+        with:
+          command: inspect
+          wasm: contract.wasm
+          security: "true"
+          format: sarif
+          sarif: observatory.sarif
       - name: Compare against the baseline
         uses: Tech-Cred/stellar-contract-platform/.github/actions/observatory@main
         with:
@@ -198,15 +229,28 @@ jobs:
           wasm: contract.wasm
           failure-threshold: lenient
           report: observatory-compat-lenient.json
+      - name: Verify the artifact against an offline RPC fixture
+        uses: Tech-Cred/stellar-contract-platform/.github/actions/observatory@main
+        with:
+          command: verify
+          wasm: contract.wasm
+          contract: CAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQTD2L
+          rpc-fixture: ci/rpc-fixture.json
+          network: testnet
+          report: observatory-verify.json
 ```
 
-`compat` exits `6` for an incompatible change, so the step fails the job. Use
-`continue-on-error: true` on that step when the report is advisory, or inspect
+`compat` exits `6` for an incompatible change and `verify` exits `7` on a
+mismatch or `8` when inconclusive, so those steps fail the job. Use
+`continue-on-error: true` on a step when the report is advisory, or inspect
 `steps.<id>.outputs.exit-code` to gate explicitly.
 
 The repository workflow `.github/workflows/observatory-action.yml` exercises all
-three commands against the demo fixtures, including policy-file and
-failure-threshold compat runs and missing-policy validation.
+four commands against the demo fixtures, including policy-file and
+failure-threshold compat runs, missing-policy validation, SARIF output, verify
+with and without a fixture, invalid command/format combinations, and a separate
+job that installs the pinned release asset with `version` (no `path`) and
+asserts the installed CLI version.
 
 ## GitLab CI
 
