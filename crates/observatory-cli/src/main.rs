@@ -21,6 +21,10 @@ use observatory_core::limits::MAX_WASM_BYTES;
 use observatory_core::{
     ExitCode as ObservatoryExit, Network, ObservatoryError, OutputFormat, Result,
 };
+use observatory_deployment::{
+    build_manifest_report, ManifestComparisonReport, ManifestEntryOutcome, DEFAULT_LEFT_NETWORK,
+    DEFAULT_RIGHT_NETWORK,
+};
 use observatory_diff::{diff, Severity};
 use observatory_interface::ContractInterface;
 use observatory_output::{report, ErrorReport};
@@ -238,6 +242,11 @@ enum DeploymentCommand {
         /// Network label for the right side.
         #[arg(long, default_value = "testnet")]
         right_network: String,
+    },
+    /// Compare every contract listed in a versioned JSON manifest.
+    Manifest {
+        /// Path to the deployment comparison manifest.
+        manifest: PathBuf,
     },
 }
 
@@ -963,6 +972,13 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
             )?;
             Ok(ObservatoryExit::Success)
         }
+        Command::Deployment(DeploymentCommand::Manifest { manifest }) => {
+            let report = run_deployment_manifest(manifest)?;
+            emit(format, cli.compact, "deployment.manifest", &report, || {
+                print_manifest_report(&report)
+            })?;
+            Ok(ObservatoryExit::Success)
+        }
         Command::Verify(VerifyCommand::Artifact {
             wasm,
             contract,
@@ -1279,6 +1295,7 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                     },
                 },
                 route_limits: project.route_limits(),
+                key_limits: std::collections::BTreeMap::new(),
                 cors: project.cors(),
                 webhook_store_path: project
                     .webhook_store_path()
@@ -1515,6 +1532,125 @@ fn load_network_contract(
         _ => Err(ObservatoryError::invalid(
             "each side needs exactly one of --left-wasm/--left-fixture (or the right equivalents)",
         )),
+    }
+}
+
+/// Resolve a manifest-relative path, leaving absolute paths and stdin intact.
+fn resolve_manifest_path(base: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() || is_stdin(path) {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+/// Load and compare every contract in a deployment manifest.
+///
+/// The manifest is parsed and fully validated before any artifact is read or
+/// RPC fixture is contacted, so structural errors cannot produce a partial
+/// run. Per-entry loading failures are retained in the report instead.
+fn run_deployment_manifest(path: &Path) -> Result<ManifestComparisonReport> {
+    let text = read_text(path)?;
+    let manifest = observatory_deployment::parse_manifest(&text)?;
+    let base = path.parent().unwrap_or_else(|| Path::new("."));
+
+    let mut stdin_seen = false;
+    for entry in &manifest.contracts {
+        for side in [&entry.left, &entry.right] {
+            if side.wasm.as_deref().is_some_and(is_stdin) {
+                if stdin_seen {
+                    return Err(ObservatoryError::invalid(
+                        "only one manifest side may read from stdin (`-`)",
+                    ));
+                }
+                stdin_seen = true;
+            }
+        }
+    }
+
+    let mut outcomes = Vec::with_capacity(manifest.contracts.len());
+    for entry in &manifest.contracts {
+        let contract = entry.contract.as_deref();
+        let left_network = entry
+            .left
+            .network
+            .clone()
+            .unwrap_or_else(|| DEFAULT_LEFT_NETWORK.to_string());
+        let right_network = entry
+            .right
+            .network
+            .clone()
+            .unwrap_or_else(|| DEFAULT_RIGHT_NETWORK.to_string());
+        let left_wasm = entry
+            .left
+            .wasm
+            .as_deref()
+            .map(|value| resolve_manifest_path(base, value));
+        let left_fixture = entry
+            .left
+            .fixture
+            .as_deref()
+            .map(|value| resolve_manifest_path(base, value));
+        let right_wasm = entry
+            .right
+            .wasm
+            .as_deref()
+            .map(|value| resolve_manifest_path(base, value));
+        let right_fixture = entry
+            .right
+            .fixture
+            .as_deref()
+            .map(|value| resolve_manifest_path(base, value));
+
+        let result = (|| {
+            let left = load_network_contract(
+                contract,
+                &left_network,
+                left_wasm.as_deref(),
+                left_fixture.as_deref(),
+            )?;
+            let right = load_network_contract(
+                contract,
+                &right_network,
+                right_wasm.as_deref(),
+                right_fixture.as_deref(),
+            )?;
+            Ok(observatory_deployment::compare_networks(left, right))
+        })();
+
+        outcomes.push(ManifestEntryOutcome {
+            name: entry.name.clone(),
+            contract_id: entry.contract.clone(),
+            left_network,
+            right_network,
+            result,
+        });
+    }
+
+    Ok(build_manifest_report(manifest.version, outcomes))
+}
+
+fn print_manifest_report(report: &ManifestComparisonReport) {
+    println!(
+        "{} contracts: {} matched, {} mismatched, {} unknown, {} errors",
+        report.summary.total,
+        report.summary.matched,
+        report.summary.mismatched,
+        report.summary.unknown,
+        report.summary.errors
+    );
+    for entry in &report.contracts {
+        match &entry.comparison {
+            Some(comparison) => println!(
+                "{}: hash {:?}, interface {:?}",
+                entry.name, comparison.hash, comparison.interface
+            ),
+            None => println!(
+                "{}: ERROR {}",
+                entry.name,
+                entry.error.as_deref().unwrap_or("unknown error")
+            ),
+        }
     }
 }
 

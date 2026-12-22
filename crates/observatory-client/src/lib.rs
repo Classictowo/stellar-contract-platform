@@ -297,6 +297,8 @@ pub enum ApiErrorCode {
     CorsOriginDenied,
     /// An idempotency key was reused for a different request.
     IdempotencyConflict,
+    /// The API key has expired.
+    KeyExpired,
     /// Server-side failure.
     Internal,
     /// Engine: invalid input.
@@ -334,6 +336,7 @@ impl ApiErrorCode {
             "rate_limited" => ApiErrorCode::RateLimited,
             "cors_origin_denied" => ApiErrorCode::CorsOriginDenied,
             "idempotency_conflict" => ApiErrorCode::IdempotencyConflict,
+            "key_expired" => ApiErrorCode::KeyExpired,
             "internal" => ApiErrorCode::Internal,
             "invalid_input" => ApiErrorCode::InvalidInput,
             "decode" => ApiErrorCode::Decode,
@@ -361,6 +364,7 @@ impl ApiErrorCode {
             ApiErrorCode::RateLimited => "rate_limited",
             ApiErrorCode::CorsOriginDenied => "cors_origin_denied",
             ApiErrorCode::IdempotencyConflict => "idempotency_conflict",
+            ApiErrorCode::KeyExpired => "key_expired",
             ApiErrorCode::Internal => "internal",
             ApiErrorCode::InvalidInput => "invalid_input",
             ApiErrorCode::Decode => "decode",

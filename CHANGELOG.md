@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Deployment: `deployment manifest` compares multiple named contracts in one
+  deterministic report, with a versioned, strictly validated manifest, an
+  overall summary, per-contract verdicts, and isolated per-entry errors. See
+  `docs/deployment.md` (#240).
 - Output: CLI and API JSON envelopes include producer metadata (`tool`,
   `version`, `schema_version`, `kind`), including error reports. The library
   exposes `report_with_version` and `ErrorReport::from_error_with_version` for
@@ -147,6 +151,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- WASM: `validate` now runs a full `wasmparser::Validator` pass, so modules with
+  invalid function bodies or local indices are rejected while `inspect` remains
+  a bounded structural parser. See `docs/contract-inspection.md` (#337).
+- WASM: `inspect` now caps retained memories at `MAX_MEMORIES` (4096) and sets
+  `truncated` when a module declares more, keeping inspection reports bounded
+  under the multi-memory proposal. See `docs/contract-inspection.md` (#338).
+- Diff: documentation-only changes to events, structs, unions, enums, and error
+  enums are now reported as informational instead of breaking or being dropped,
+  and event renderings include prefix topics and data format. See
+  `docs/interface-diff.md` (#341).
 - CLI: `verify artifact` and `verify interface` honour `ci.fail_on`, a
   comma-separated list of the verification statuses that fail the build. The
   default stays `MISMATCH,INSUFFICIENT_DATA,ERROR`; omitting a status makes it

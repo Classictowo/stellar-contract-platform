@@ -1827,6 +1827,7 @@ mod tests {
                 local_wasm_hash: "aa".repeat(32),
                 deployed_wasm_hash: Some("bb".repeat(32)),
                 detail: detail.to_string(),
+                artifact: None,
             };
         BatchVerification::from_results(vec![
             result(VerificationStatus::Match, "Cmatch", "all good"),
@@ -1901,6 +1902,7 @@ mod tests {
             local_wasm_hash: "aa".repeat(32),
             deployed_wasm_hash: None,
             detail: format!("prefix <&> {}", "x".repeat(1000)),
+            artifact: None,
         };
         let batch = BatchVerification::from_results(vec![result]);
         let xml = render_junit_xml(&batch);

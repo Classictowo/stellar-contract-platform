@@ -23,6 +23,7 @@
 //! | Event removed | breaking |
 //! | Event renamed (identical shape) | breaking |
 //! | Event definition changed | breaking |
+//! | Event documentation only | informational |
 
 use observatory_interface::ContractInterface;
 use observatory_spec::{SpecEvent, SpecFunction, SpecStruct, SpecType, SpecUnion};
@@ -387,6 +388,15 @@ fn diff_types(old: &ContractInterface, new: &ContractInterface, out: &mut Vec<Ch
                     old: Some(old_entry.render.clone()),
                     new: Some(new_entry.render.clone()),
                 });
+            } else if old_entry.docs != new_entry.docs {
+                out.push(Change {
+                    kind: ChangeKind::TypeChanged,
+                    severity: Severity::Informational,
+                    path: format!("type::{name}"),
+                    detail: format!("documentation of type `{name}` changed"),
+                    old: None,
+                    new: None,
+                });
             }
         }
     }
@@ -472,14 +482,25 @@ fn diff_events(old: &ContractInterface, new: &ContractInterface, out: &mut Vec<C
             .find(|candidate| candidate.name == event.name)
         {
             if event != replacement {
-                out.push(Change {
-                    kind: ChangeKind::EventChanged,
-                    severity: Severity::Breaking,
-                    path: format!("event::{}", event.name),
-                    detail: format!("event `{}` changed", event.name),
-                    old: Some(render_event(event)),
-                    new: Some(render_event(replacement)),
-                });
+                if event_without_doc(event) == event_without_doc(replacement) {
+                    out.push(Change {
+                        kind: ChangeKind::EventChanged,
+                        severity: Severity::Informational,
+                        path: format!("event::{}", event.name),
+                        detail: format!("documentation of event `{}` changed", event.name),
+                        old: None,
+                        new: None,
+                    });
+                } else {
+                    out.push(Change {
+                        kind: ChangeKind::EventChanged,
+                        severity: Severity::Breaking,
+                        path: format!("event::{}", event.name),
+                        detail: format!("event `{}` changed", event.name),
+                        old: Some(render_event(event)),
+                        new: Some(render_event(replacement)),
+                    });
+                }
             }
         }
     }
@@ -600,6 +621,7 @@ fn event_shape_key(event: &SpecEvent) -> String {
 struct TypeEntry {
     render: String,
     shape: String,
+    docs: String,
 }
 
 fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String, TypeEntry> {
@@ -610,6 +632,7 @@ fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String,
             TypeEntry {
                 render: render_struct(item),
                 shape: struct_shape_key(item),
+                docs: struct_docs_key(item),
             },
         );
     }
@@ -619,6 +642,7 @@ fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String,
             TypeEntry {
                 render: render_union(item),
                 shape: union_shape_key(item),
+                docs: union_docs_key(item),
             },
         );
     }
@@ -628,6 +652,7 @@ fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String,
             TypeEntry {
                 render: render_enum(&item.name, &item.cases),
                 shape: enum_shape_key("enum", &item.cases),
+                docs: enum_docs_key(&item.doc, &item.cases),
             },
         );
     }
@@ -637,10 +662,52 @@ fn type_map(interface: &ContractInterface) -> std::collections::BTreeMap<String,
             TypeEntry {
                 render: render_enum(&item.name, &item.cases),
                 shape: enum_shape_key("error_enum", &item.cases),
+                docs: enum_docs_key(&item.doc, &item.cases),
             },
         );
     }
     map
+}
+
+fn docs_key(doc: &str, parts: &[String]) -> String {
+    let mut key = String::from(doc);
+    for part in parts {
+        key.push('\u{1f}');
+        key.push_str(part);
+    }
+    key
+}
+
+fn struct_docs_key(item: &SpecStruct) -> String {
+    docs_key(
+        &item.doc,
+        &item
+            .fields
+            .iter()
+            .map(|field| field.doc.clone())
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn union_docs_key(item: &SpecUnion) -> String {
+    docs_key(
+        &item.doc,
+        &item
+            .cases
+            .iter()
+            .map(|case| case.doc.clone())
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn enum_docs_key(doc: &str, cases: &[observatory_spec::SpecEnumCase]) -> String {
+    docs_key(
+        doc,
+        &cases
+            .iter()
+            .map(|case| case.doc.clone())
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn group_types_by_shape<'a>(
@@ -804,6 +871,12 @@ fn render_enum(name: &str, cases: &[observatory_spec::SpecEnumCase]) -> String {
     format!("enum {name} {{ {cases} }}")
 }
 
+fn event_without_doc(event: &SpecEvent) -> SpecEvent {
+    let mut event = event.clone();
+    event.doc.clear();
+    event
+}
+
 fn render_event(event: &SpecEvent) -> String {
     let params = event
         .params
@@ -811,7 +884,13 @@ fn render_event(event: &SpecEvent) -> String {
         .map(|param| format!("{}: {} ({})", param.name, param.ty, param.location))
         .collect::<Vec<_>>()
         .join(", ");
-    format!("event {}({})", event.name, params)
+    format!(
+        "event {}(prefix_topics=[{}], params=[{}], data_format={})",
+        event.name,
+        event.prefix_topics.join(", "),
+        params,
+        event.data_format
+    )
 }
 
 #[cfg(test)]
@@ -819,10 +898,13 @@ mod tests {
     use super::*;
     use observatory_spec::normalize;
     use observatory_testutil::spec::{
-        spec_enum, spec_error_enum, spec_event, spec_function, spec_function_with_doc, spec_struct,
-        spec_union,
+        spec_enum, spec_enum_with_doc, spec_error_enum, spec_error_enum_with_doc, spec_event,
+        spec_event_with_doc, spec_function, spec_function_with_doc, spec_struct,
+        spec_struct_with_doc, spec_union, spec_union_with_doc,
     };
-    use stellar_xdr::{ScSpecEntry, ScSpecEventParamLocationV0, ScSpecTypeDef};
+    use stellar_xdr::{
+        ScSpecEntry, ScSpecEventDataFormat, ScSpecEventParamLocationV0, ScSpecTypeDef,
+    };
 
     fn interface(entries: Vec<ScSpecEntry>) -> ContractInterface {
         ContractInterface::from_spec(normalize(entries))
@@ -1508,5 +1590,119 @@ mod tests {
             Severity::Informational,
             "function::documented",
         );
+    }
+
+    #[test]
+    fn documentation_only_event_change_is_informational() {
+        let params = &[(
+            "amount",
+            ScSpecTypeDef::I128,
+            ScSpecEventParamLocationV0::Data,
+        )];
+        let result = diff(
+            &interface(vec![spec_event("evt", &["transfer"], params)]),
+            &interface(vec![spec_event_with_doc(
+                "evt",
+                "updated docs",
+                &["transfer"],
+                params,
+                ScSpecEventDataFormat::SingleValue,
+            )]),
+        );
+        assert_eq!(result.changes.len(), 1);
+        assert_eq!(result.changes[0].kind, ChangeKind::EventChanged);
+        assert_eq!(result.changes[0].severity, Severity::Informational);
+        assert!(result.changes[0].detail.contains("documentation"));
+    }
+
+    #[test]
+    fn documentation_only_type_changes_are_informational() {
+        let cases = [
+            (
+                spec_struct("DocStruct", &[("a", ScSpecTypeDef::U32)]),
+                spec_struct_with_doc(
+                    "DocStruct",
+                    "docs",
+                    &[("a", "field docs", ScSpecTypeDef::U32)],
+                ),
+                "DocStruct",
+            ),
+            (
+                spec_union("DocUnion", &[("None", None)]),
+                spec_union_with_doc("DocUnion", "docs", &[("None", "case docs", None)]),
+                "DocUnion",
+            ),
+            (
+                spec_enum("DocEnum", &[("A", 0)]),
+                spec_enum_with_doc("DocEnum", "docs", &[("A", "case docs", 0)]),
+                "DocEnum",
+            ),
+            (
+                spec_error_enum("DocError", &[("E", 1)]),
+                spec_error_enum_with_doc("DocError", "docs", &[("E", "case docs", 1)]),
+                "DocError",
+            ),
+        ];
+        for (old, new, name) in cases {
+            let result = diff(&interface(vec![old]), &interface(vec![new]));
+            assert_eq!(
+                result.changes.len(),
+                1,
+                "unexpected changes: {:?}",
+                result.changes
+            );
+            assert_eq!(result.changes[0].kind, ChangeKind::TypeChanged);
+            assert_eq!(result.changes[0].severity, Severity::Informational);
+            assert_eq!(result.changes[0].path, format!("type::{name}"));
+            assert!(result.changes[0].detail.contains("documentation"));
+        }
+    }
+
+    #[test]
+    fn event_render_includes_prefix_topics_and_data_format() {
+        let params = &[(
+            "amount",
+            ScSpecTypeDef::I128,
+            ScSpecEventParamLocationV0::Data,
+        )];
+        let old = interface(vec![spec_event_with_doc(
+            "evt",
+            "",
+            &["transfer"],
+            params,
+            ScSpecEventDataFormat::SingleValue,
+        )]);
+        let new_data_format = interface(vec![spec_event_with_doc(
+            "evt",
+            "",
+            &["transfer"],
+            params,
+            ScSpecEventDataFormat::Vec,
+        )]);
+        let change = diff(&old, &new_data_format)
+            .changes
+            .into_iter()
+            .find(|change| change.kind == ChangeKind::EventChanged)
+            .expect("data format change");
+        let old_render = change.old.expect("old render");
+        let new_render = change.new.expect("new render");
+        assert_ne!(old_render, new_render);
+        assert!(old_render.contains("data_format="));
+        assert!(new_render.contains("data_format="));
+
+        let new_prefix = interface(vec![spec_event_with_doc(
+            "evt",
+            "",
+            &["mint"],
+            params,
+            ScSpecEventDataFormat::SingleValue,
+        )]);
+        let change = diff(&old, &new_prefix)
+            .changes
+            .into_iter()
+            .find(|change| change.kind == ChangeKind::EventChanged)
+            .expect("prefix topic change");
+        let new_render = change.new.expect("new render");
+        assert!(new_render.contains("prefix_topics=[mint]"));
     }
 }

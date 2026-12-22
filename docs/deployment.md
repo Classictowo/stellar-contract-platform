@@ -290,6 +290,76 @@ The library exposes the same pieces: `network_contract_from_wasm` for offline
 inputs, `network_contract_from_rpc` for a fixture or live transport, and
 `compare_networks`.
 
+## Manifest comparison
+
+`deployment manifest` compares several named contracts in one deterministic
+report. It is the multi-contract counterpart of `deployment compare`; the
+single-contract command and its JSON output are unchanged.
+
+```bash
+stellar-contract-platform deployment manifest deployment-manifest.json --json
+```
+
+The manifest is a versioned JSON document. `version` must be `1` and
+`contracts` must be a non-empty list of uniquely named entries:
+
+```json
+{
+  "version": 1,
+  "contracts": [
+    {
+      "name": "token",
+      "contract": "C...",
+      "left": { "fixture": "fixtures/mainnet.json", "network": "mainnet" },
+      "right": { "fixture": "fixtures/testnet.json", "network": "testnet" }
+    },
+    {
+      "name": "vault",
+      "left": { "wasm": "artifacts/vault-v1.wasm" },
+      "right": { "wasm": "artifacts/vault-v2.wasm", "network": "v2" }
+    }
+  ]
+}
+```
+
+Field rules:
+
+- `name` is required, non-empty, and unique across entries; it labels the
+  per-contract section of the report.
+- `contract` is a contract id (`C...`). It is required when *either* side uses
+  `fixture`, and may be omitted when both sides use `wasm`.
+- Each side must set exactly one of `wasm` (a local artifact, or `-` for stdin)
+  or `fixture` (an RPC fixture). Relative paths are resolved against the
+  manifest file's directory.
+- `network` is optional. It defaults to `mainnet` for `left` and `testnet` for
+  `right`, matching `deployment compare`.
+- Unknown fields are rejected, and only one side may read from stdin.
+
+The whole manifest is parsed and validated before any artifact is read or RPC
+fixture is contacted. Errors name the offending field path, for example
+`contracts[0].left.fixture requires 'contract' on the entry`.
+
+The JSON report has `kind: deployment.manifest` and contains:
+
+- `version` — the manifest schema version.
+- `summary` — `total`, `matched`, `mismatched`, `unknown`, and `errors` counts,
+  plus overall `hash` and `interface` verdicts. An overall verdict is
+  `mismatch` if any comparable entry differs, `match` if at least one matches
+  and none differ, and `unknown` otherwise. Entries that could not be compared
+  are counted in `errors` and excluded from the verdict aggregation.
+- `contracts` — one section per entry, in manifest order, with `name`, optional
+  `contract_id`, resolved network labels, and either `comparison` (the same
+  shape as `deployment.compare`) or `error`.
+
+A failure loading one entry does not hide the other results: the command still
+emits a combined report and exits `0`. Structural manifest errors fail before
+any comparison starts. As with single-contract comparison, no live network
+access occurs when sides are local artifacts or fixtures.
+
+The reusable types and functions live in `observatory_deployment`:
+`ComparisonManifest`, `parse_manifest`, `validate_manifest`,
+`build_manifest_report`, and `ManifestComparisonReport`.
+
 ## Limitations
 
 - Only WASM-backed instances expose a hash; Stellar-asset contracts report no

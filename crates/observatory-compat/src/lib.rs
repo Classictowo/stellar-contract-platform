@@ -425,8 +425,10 @@ pub fn assess(
 mod tests {
     use super::*;
     use observatory_spec::normalize;
-    use observatory_testutil::spec::{spec_event, spec_function, spec_struct};
-    use stellar_xdr::{ScSpecEntry, ScSpecTypeDef};
+    use observatory_testutil::spec::{spec_event, spec_event_with_doc, spec_function, spec_struct};
+    use stellar_xdr::{
+        ScSpecEntry, ScSpecEventDataFormat, ScSpecEventParamLocationV0, ScSpecTypeDef,
+    };
 
     fn interface(entries: Vec<ScSpecEntry>) -> ContractInterface {
         ContractInterface::from_spec(normalize(entries))
@@ -475,6 +477,31 @@ mod tests {
             assess(&old, &new, CompatibilityPolicy::default()).status,
             CompatibilityStatus::Incompatible
         );
+    }
+
+    #[test]
+    fn documentation_only_event_change_is_compatible() {
+        let params = &[(
+            "amount",
+            ScSpecTypeDef::I128,
+            ScSpecEventParamLocationV0::Data,
+        )];
+        let old = interface(vec![spec_event("e", &[], params)]);
+        let new = interface(vec![spec_event_with_doc(
+            "e",
+            "updated docs",
+            &[],
+            params,
+            ScSpecEventDataFormat::SingleValue,
+        )]);
+        let assessment = assess(&old, &new, CompatibilityPolicy::strict());
+        assert_eq!(assessment.status, CompatibilityStatus::Compatible);
+        assert!(assessment
+            .diff
+            .changes
+            .iter()
+            .any(|change| change.kind == ChangeKind::EventChanged
+                && change.severity == Severity::Informational));
     }
 
     #[test]

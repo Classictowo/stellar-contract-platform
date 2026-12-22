@@ -2,6 +2,11 @@
 
 `inspect` answers "what is inside this artifact?" without executing it.
 
+`observatory_wasm::validate` is a full `wasmparser` validation pass: it checks
+function bodies, local indices, and memory operations in addition to section
+structure. `inspect` remains a bounded structural parser and does not validate
+code sections, so an invalid body can still be inspected.
+
 ## Reported fields
 
 | Field | Meaning |
@@ -32,9 +37,10 @@
 
 - Inspection never executes the module.
 - Input is bounded to 64 MiB (`MAX_WASM_BYTES`).
-- Import/export/custom-section, table, data, and element lists are bounded;
-  `truncated` reports clipping. Counts are still read from section headers, so
-  they stay exact when a summary list is clipped.
+- Import/export/custom-section, table, data, element, and memory lists are
+  bounded. Memories are capped at `MAX_MEMORIES` (4096); `truncated` reports
+  clipping. Counts are still read from section headers, so they stay exact when
+  a summary list is clipped.
 - Malformed input returns a structured error (`wasm error`).
 - The `producers` section is decoded into bounded lists (at most
   `MAX_PRODUCER_ENTRIES` entries across all categories); its absence is not an
