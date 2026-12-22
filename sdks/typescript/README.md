@@ -64,9 +64,15 @@ const nextPage = await client.listJobs({
 const current = await client.getJob(job.id);
 await client.cancelJob(job.id);
 
-// API keys (admin): the plaintext key is returned once, at creation
-const createdKey = await client.createKey({ role: "developer", label: "ci" });
+// API keys (admin): the plaintext key is returned once, at creation/rotation
+const createdKey = await client.createKey({
+  role: "developer",
+  label: "ci",
+  expires_at: 1893456000,
+});
 const keys = await client.listKeys({ limit: 50 });
+const rotated = await client.rotateKey(createdKey.id, 3600);
+const principal = await client.me();
 await client.revokeKey(createdKey.id);
 
 // Webhooks: the signing secret is returned once, at creation
@@ -85,9 +91,13 @@ const audit = await client.listAuditEvents({ limit: 100 });
 
 List methods accept `{ limit, cursor }` and return a `Page<T>` with `items`,
 `count`, `has_more`, and `next_cursor` (null when there are no more items).
-`createKey` and `createWebhook` are the only calls that return `plaintext` and
-`secret`; list, get, and update responses never include them, and the client
-does not log request or response bodies.
+Key creation accepts optional `expires_at`; key records expose optional
+`expires_at` and `last_used_at`. `rotateKey(id, graceSecs?)` returns a
+`RotatedApiKey`, and `me()` returns the authenticated `Principal` with its
+granted permissions. `createKey`, `rotateKey`, and `createWebhook` are the only
+calls that return `plaintext` and `secret`; list, get, rotate-metadata, and
+update responses never include previous secrets, and the client does not log
+request or response bodies. Known error codes include `key_expired`.
 
 ## Idempotency and retries
 
@@ -144,10 +154,15 @@ await client.createWebhook(
   the fetch or response body cancels it, and the client removes its abort
   listener and clears the timeout timer when the request settles. The client
   does not alter the signal's own reason.
+- **Bounds**: `maxResponseBytes` defaults to 8 MiB. A declared `Content-Length`
+  over the limit is rejected before reading, and streamed bodies are counted
+  while reading and cancelled as soon as they exceed the limit with a typed
+  `ResponseTooLargeError`. Artifacts larger than `MAX_WASM_BYTES` (64 MiB) fail
+  with `RequestTooLargeError` before base64 encoding or calling `fetch`.
 - **Errors**: `ApiError` carries `status` and a typed `code` (`unauthorized`,
-  `forbidden`, `rate_limited`, `wasm`, `rpc`, and so on). Transport, decode, and
-  configuration failures use their own classes, all extending
-  `ObservatoryError`.
+  `key_expired`, `forbidden`, `rate_limited`, `wasm`, `rpc`, and so on).
+  Transport, decode, size-limit, and configuration failures use their own
+  classes, all extending `ObservatoryError`.
 
 The models in `src/models.ts` mirror the response shapes published in
 `docs/schemas/` and the OpenAPI document.

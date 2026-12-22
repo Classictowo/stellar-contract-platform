@@ -281,6 +281,8 @@ pub enum ApiErrorCode {
     BadRequest,
     /// Missing or invalid API key.
     Unauthorized,
+    /// The API key has expired.
+    KeyExpired,
     /// The key lacks the required permission.
     Forbidden,
     /// Unknown route.
@@ -328,6 +330,7 @@ impl ApiErrorCode {
         match code {
             "bad_request" => ApiErrorCode::BadRequest,
             "unauthorized" => ApiErrorCode::Unauthorized,
+            "key_expired" => ApiErrorCode::KeyExpired,
             "forbidden" => ApiErrorCode::Forbidden,
             "not_found" => ApiErrorCode::NotFound,
             "method_not_allowed" => ApiErrorCode::MethodNotAllowed,
@@ -356,6 +359,7 @@ impl ApiErrorCode {
         match self {
             ApiErrorCode::BadRequest => "bad_request",
             ApiErrorCode::Unauthorized => "unauthorized",
+            ApiErrorCode::KeyExpired => "key_expired",
             ApiErrorCode::Forbidden => "forbidden",
             ApiErrorCode::NotFound => "not_found",
             ApiErrorCode::MethodNotAllowed => "method_not_allowed",
@@ -682,16 +686,20 @@ pub struct CreateKeyRequest {
     pub scopes: Option<Vec<ApiScope>>,
     /// Human-readable label.
     pub label: String,
+    /// Optional expiry timestamp in epoch seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 impl CreateKeyRequest {
-    /// Build a key request with no explicit scopes.
+    /// Build a key request with no explicit scopes or expiry.
     #[must_use]
     pub fn new(role: ApiRole, label: impl Into<String>) -> Self {
         CreateKeyRequest {
             role,
             scopes: None,
             label: label.into(),
+            expires_at: None,
         }
     }
 }
@@ -712,6 +720,12 @@ pub struct ApiKeyRecord {
     /// Whether the key is revoked.
     #[serde(default)]
     pub revoked: bool,
+    /// Last successful authentication timestamp in epoch seconds.
+    #[serde(default)]
+    pub last_used_at: Option<u64>,
+    /// Optional expiry timestamp in epoch seconds.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
 }
 
 /// Response from creating an API key; the plaintext is shown once.
@@ -731,6 +745,12 @@ pub struct CreatedApiKey {
     /// Reminder note from the server.
     #[serde(default)]
     pub note: String,
+    /// Last successful authentication timestamp in epoch seconds.
+    #[serde(default)]
+    pub last_used_at: Option<u64>,
+    /// Optional expiry timestamp in epoch seconds.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
 }
 
 impl std::fmt::Debug for CreatedApiKey {
@@ -743,8 +763,69 @@ impl std::fmt::Debug for CreatedApiKey {
             .field("label", &self.label)
             .field("plaintext", &"[REDACTED]")
             .field("note", &self.note)
+            .field("last_used_at", &self.last_used_at)
+            .field("expires_at", &self.expires_at)
             .finish()
     }
+}
+
+/// Response from rotating an API key; the replacement plaintext is shown once.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct RotatedApiKey {
+    /// Replacement key id.
+    pub id: String,
+    /// Granted role inherited from the old key.
+    pub role: ApiRole,
+    /// Optional permission scopes inherited from the old key.
+    #[serde(default)]
+    pub scopes: Option<Vec<ApiScope>>,
+    /// Human label inherited from the old key.
+    #[serde(default)]
+    pub label: String,
+    /// Plaintext key, shown only in this response.
+    pub plaintext: String,
+    /// Id of the key that was replaced.
+    pub replaces: String,
+    /// Grace period in seconds during which the old key stays valid.
+    #[serde(default)]
+    pub grace_secs: Option<u64>,
+    /// Reminder note from the server.
+    #[serde(default)]
+    pub note: String,
+}
+
+impl std::fmt::Debug for RotatedApiKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RotatedApiKey")
+            .field("id", &self.id)
+            .field("role", &self.role)
+            .field("scopes", &self.scopes)
+            .field("label", &self.label)
+            .field("plaintext", &"[REDACTED]")
+            .field("replaces", &self.replaces)
+            .field("grace_secs", &self.grace_secs)
+            .field("note", &self.note)
+            .finish()
+    }
+}
+
+/// The authenticated caller's principal metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Principal {
+    /// The API-key id.
+    pub key_id: String,
+    /// Human-readable key label, when the key is still listed.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Granted role.
+    pub role: ApiRole,
+    /// Optional permission scopes.
+    #[serde(default)]
+    pub scopes: Option<Vec<ApiScope>>,
+    /// Permissions the principal can actually exercise.
+    #[serde(default)]
+    pub granted_permissions: Vec<ApiScope>,
 }
 
 /// Response from revoking an API key.
@@ -1151,6 +1232,32 @@ impl Client {
         self.send_mutating("api_key_revoked", "DELETE", &path, None)
     }
 
+    /// Rotate a live API key. The replacement plaintext is returned only in
+    /// this response.
+    ///
+    /// Errors map to [`ClientError::Api`] for 401, 403, 404, 429, and
+    /// validation failures.
+    pub fn rotate_key(
+        &self,
+        id: &str,
+        grace_secs: Option<u64>,
+    ) -> Result<RotatedApiKey, ClientError> {
+        let mut body = serde_json::Map::new();
+        if let Some(grace_secs) = grace_secs {
+            body.insert("grace_secs".to_string(), serde_json::json!(grace_secs));
+        }
+        let body = Value::Object(body);
+        let path = format!("/api/v1/keys/{}/rotate", encode_segment(id));
+        self.send_mutating("api_key", "POST", &path, Some(&body))
+    }
+
+    /// Fetch the authenticated caller's principal metadata.
+    ///
+    /// Errors map to [`ClientError::Api`] for 401 and 429.
+    pub fn me(&self) -> Result<Principal, ClientError> {
+        self.get("principal", "/api/v1/me")
+    }
+
     /// Register a webhook subscription. The signing secret is returned only in
     /// this response.
     ///
@@ -1475,6 +1582,11 @@ mod tests {
         );
         assert_eq!(ApiErrorCode::from_code("wasm").as_str(), "wasm");
         assert_eq!(
+            ApiErrorCode::from_code("key_expired"),
+            ApiErrorCode::KeyExpired
+        );
+        assert_eq!(ApiErrorCode::KeyExpired.as_str(), "key_expired");
+        assert_eq!(
             ApiErrorCode::from_code("custom"),
             ApiErrorCode::Other("custom".to_string())
         );
@@ -1587,10 +1699,26 @@ mod tests {
             label: "ci".to_string(),
             plaintext: "sco_secret_value".to_string(),
             note: "shown once".to_string(),
+            last_used_at: None,
+            expires_at: None,
         };
         let debug = format!("{key:?}");
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("sco_secret_value"));
+
+        let rotated = RotatedApiKey {
+            id: "key-2".to_string(),
+            role: ApiRole::Admin,
+            scopes: None,
+            label: "ci".to_string(),
+            plaintext: "sco_rotated_value".to_string(),
+            replaces: "key-1".to_string(),
+            grace_secs: Some(60),
+            note: "shown once".to_string(),
+        };
+        let debug = format!("{rotated:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("sco_rotated_value"));
 
         let webhook = CreatedWebhook {
             id: "wh-1".to_string(),

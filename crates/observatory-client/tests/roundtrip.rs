@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use observatory_api::Api;
 use observatory_client::{
-    ApiErrorCode, ApiRole, Client, ClientError, CreateJobRequest, CreateKeyRequest,
+    ApiErrorCode, ApiRole, ApiScope, Client, ClientError, CreateJobRequest, CreateKeyRequest,
     CreateWebhookRequest, EventsRequest, Policy, RetryClock, RetryPolicy, UpdateWebhookRequest,
     WebhookEvent,
 };
@@ -174,22 +174,41 @@ fn round_trips_keys_and_audit_events() {
     let (addr, key) = start_api_with_role(100, Role::Admin);
     let client = client(addr, &key);
 
-    let created = client
-        .create_key(&CreateKeyRequest::new(ApiRole::Developer, "client-created"))
-        .unwrap();
+    let expires_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let mut key_request = CreateKeyRequest::new(ApiRole::Developer, "client-created");
+    key_request.expires_at = Some(expires_at);
+    let created = client.create_key(&key_request).unwrap();
     assert!(created.plaintext.starts_with("sco_"));
     assert!(!format!("{created:?}").contains(&created.plaintext));
     assert!(!created.plaintext.is_empty());
+    assert_eq!(created.expires_at, Some(expires_at));
 
     let keys = client.list_keys(Some(10), None).unwrap();
-    assert!(keys
-        .items
-        .iter()
-        .any(|record| record.id == created.id && !record.revoked));
+    assert!(keys.items.iter().any(|record| record.id == created.id
+        && !record.revoked
+        && record.expires_at == Some(expires_at)));
+
+    let rotated = client.rotate_key(&created.id, Some(60)).unwrap();
+    assert_eq!(rotated.replaces, created.id);
+    assert_eq!(rotated.grace_secs, Some(60));
+    assert!(rotated.plaintext.starts_with("sco_"));
+    assert_ne!(rotated.plaintext, created.plaintext);
+    assert!(!format!("{rotated:?}").contains(&rotated.plaintext));
+
+    let me = client.me().unwrap();
+    assert_eq!(me.role, ApiRole::Admin);
+    assert!(me.key_id.starts_with("sco_") || !me.key_id.is_empty());
+    assert!(me.granted_permissions.contains(&ApiScope::ManageKeys));
 
     let revoked = client.revoke_key(&created.id).unwrap();
     assert_eq!(revoked.id, created.id);
     assert!(revoked.revoked);
+    let revoked_new = client.revoke_key(&rotated.id).unwrap();
+    assert!(revoked_new.revoked);
 
     let audit = client.audit_events(Some(50), None).unwrap();
     assert!(audit.items.iter().any(|event| event.action == "key.create"));

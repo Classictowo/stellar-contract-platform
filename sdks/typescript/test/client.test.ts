@@ -8,7 +8,10 @@ import {
   ApiError,
   ConfigError,
   DecodeError,
+  MAX_WASM_BYTES,
   ObservatoryClient,
+  RequestTooLargeError,
+  ResponseTooLargeError,
   TimeoutError,
   TransportError,
 } from "../src/index.ts";
@@ -955,6 +958,196 @@ test("errors do not include request secrets", async (t) => {
   );
 });
 
+test("exposes key expiry, rotation, and principal lookup", async (t) => {
+  const key = {
+    id: "key-1",
+    role: "developer",
+    scopes: null,
+    label: "ci",
+    revoked: false,
+    expires_at: 1893456000,
+    last_used_at: 100,
+  };
+  const mock = await startMock(t, (request, body, response) => {
+    const url = new URL(request.url ?? "/", "http://localhost");
+    const path = url.pathname;
+    const parsed = body ? (JSON.parse(body) as unknown) : undefined;
+    if (path === "/api/v1/keys" && request.method === "POST") {
+      assert.deepEqual(parsed, {
+        role: "developer",
+        label: "ci",
+        expires_at: 1893456000,
+      });
+      sendJson(
+        response,
+        201,
+        envelope("api_key", {
+          ...key,
+          plaintext: "sco_key_secret",
+          note: "shown once",
+        }),
+      );
+    } else if (
+      path === "/api/v1/keys/key-1/rotate" &&
+      request.method === "POST"
+    ) {
+      assert.deepEqual(parsed, { grace_secs: 60 });
+      sendJson(
+        response,
+        201,
+        envelope("api_key", {
+          id: "key-2",
+          role: "developer",
+          scopes: null,
+          label: "ci",
+          plaintext: "sco_rotated_secret",
+          replaces: "key-1",
+          grace_secs: 60,
+          note: "shown once",
+        }),
+      );
+    } else if (path === "/api/v1/me" && request.method === "GET") {
+      sendJson(
+        response,
+        200,
+        envelope("principal", {
+          key_id: "key-1",
+          label: "ci",
+          role: "admin",
+          scopes: null,
+          granted_permissions: ["read_health", "manage_keys"],
+        }),
+      );
+    } else {
+      sendJson(
+        response,
+        404,
+        JSON.stringify({ code: "not_found", message: "no" }),
+      );
+    }
+  });
+  const client = new ObservatoryClient({ baseUrl: mock.url });
+
+  const created = await client.createKey({
+    role: "developer",
+    label: "ci",
+    expires_at: 1893456000,
+  });
+  assert.equal(created.expires_at, 1893456000);
+  assert.equal(created.last_used_at, 100);
+  assert.equal(created.plaintext, "sco_key_secret");
+
+  const rotated = await client.rotateKey("key-1", 60);
+  assert.equal(rotated.replaces, "key-1");
+  assert.equal(rotated.grace_secs, 60);
+  assert.equal(rotated.plaintext, "sco_rotated_secret");
+
+  const me = await client.me();
+  assert.equal(me.key_id, "key-1");
+  assert.equal(me.label, "ci");
+  assert.equal(me.role, "admin");
+  assert.deepEqual(me.granted_permissions, ["read_health", "manage_keys"]);
+});
+
+test("maps key_expired as a typed API error code", async () => {
+  const client = new ObservatoryClient({
+    baseUrl: "http://127.0.0.1:1",
+    fetch: (async () =>
+      new Response(
+        JSON.stringify({ code: "key_expired", message: "expired" }),
+        { status: 401 },
+      )) as typeof fetch,
+  });
+  await assert.rejects(client.health(), (error: unknown) => {
+    assert.ok(error instanceof ApiError);
+    assert.equal(error.code, "key_expired");
+    assert.equal(error.status, 401);
+    return true;
+  });
+});
+
+test("rejects an oversized streamed response and cancels the stream", async () => {
+  let pulls = 0;
+  let cancelled = false;
+  const client = new ObservatoryClient({
+    baseUrl: "http://127.0.0.1:1",
+    maxResponseBytes: 10,
+    fetch: (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls += 1;
+          controller.enqueue(new Uint8Array(8));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(stream, { status: 200 });
+    }) as typeof fetch,
+  });
+
+  await assert.rejects(client.health(), (error: unknown) => {
+    assert.ok(error instanceof ResponseTooLargeError);
+    assert.equal(error.limit, 10);
+    return true;
+  });
+  assert.equal(cancelled, true);
+  assert.ok(pulls <= 3, `pulled ${pulls} chunks`);
+});
+
+test("rejects an oversized content-length before reading the body", async () => {
+  let cancelled = false;
+  let read = false;
+  const client = new ObservatoryClient({
+    baseUrl: "http://127.0.0.1:1",
+    maxResponseBytes: 10,
+    fetch: (async () =>
+      ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-length": "100" }),
+        body: {
+          cancel: async () => {
+            cancelled = true;
+          },
+          getReader: () => {
+            read = true;
+            throw new Error("body should not be read");
+          },
+        },
+      }) as unknown as Response) as typeof fetch,
+  });
+
+  await assert.rejects(
+    client.health(),
+    (error: unknown) => error instanceof ResponseTooLargeError,
+  );
+  assert.equal(cancelled, true);
+  assert.equal(read, false);
+});
+
+test("rejects oversized WASM before fetch is called", async () => {
+  let calls = 0;
+  const client = new ObservatoryClient({
+    baseUrl: "http://127.0.0.1:1",
+    fetch: (async () => {
+      calls += 1;
+      return new Response(envelope("health", { status: "ok" }));
+    }) as typeof fetch,
+  });
+  const oversized = {
+    length: MAX_WASM_BYTES + 1,
+  } as unknown as Uint8Array;
+
+  await assert.rejects(client.inspect(oversized), (error: unknown) => {
+    assert.ok(error instanceof RequestTooLargeError);
+    assert.equal(error.size, MAX_WASM_BYTES + 1);
+    assert.equal(error.limit, MAX_WASM_BYTES);
+    return true;
+  });
+  assert.equal(calls, 0);
+});
+
 test("rejects invalid configuration", () => {
   assert.throws(
     () => new ObservatoryClient({ baseUrl: "ftp://example.invalid" }),
@@ -985,6 +1178,14 @@ test("rejects invalid configuration", () => {
       new ObservatoryClient({
         baseUrl: "http://127.0.0.1",
         retry: { baseDelayMs: -1 },
+      }),
+    (error: unknown) => error instanceof ConfigError,
+  );
+  assert.throws(
+    () =>
+      new ObservatoryClient({
+        baseUrl: "http://127.0.0.1",
+        maxResponseBytes: 0,
       }),
     (error: unknown) => error instanceof ConfigError,
   );

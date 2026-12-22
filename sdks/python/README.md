@@ -27,16 +27,28 @@ except ApiError as error:
 Methods: `health`, `readiness`, `version`, `error_catalog`, `inspect`, `spec`,
 `diff`, `compatibility`, `fingerprint`, `security`, `events`, `create_job`,
 `list_jobs`, `get_job`, `cancel_job`, `create_key`, `list_keys`, `revoke_key`,
-`create_webhook`, `list_webhooks`, `get_webhook`, `update_webhook`,
-`delete_webhook`, and `list_audit_events`.
+`rotate_key`, `me`, `create_webhook`, `list_webhooks`, `get_webhook`,
+`update_webhook`, `delete_webhook`, and `list_audit_events`.
+
+Keys support optional `expires_at` on creation and expose optional `expires_at`
+and `last_used_at` metadata. `rotate_key(key_id, grace_secs=...)` returns the
+replacement plaintext once (omitted from `repr` output), and `me()` returns the
+authenticated principal with its granted permissions. Known error codes mirror
+the API catalog, including `key_expired`.
 
 - **Authentication**: `api_key` is sent as `X-API-Key`; it is never logged.
 - **Timeouts**: `timeout` seconds per attempt, default 30. A timed-out request
   raises `TimeoutError`.
 - **Retries**: `max_retries` (default 2) retries transient transport failures,
-  timeouts, and retryable HTTP statuses (`408`, `429`, `5xx`) with exponential
-  backoff. `Retry-After` is honored for HTTP errors. Non-retryable errors such
-  as `400`, `401`, and `403` fail immediately.
+  timeouts, and retryable HTTP statuses (`408`, `429`, `500`, `502`, `503`,
+  `504` by default; configurable with `retryable_statuses`) with exponential
+  backoff capped by `max_delay` (also capping `Retry-After`). Only idempotent
+  requests (GET/HEAD and side-effect-free analysis calls) are retried by
+  default. Mutating requests retry only when passed an `idempotency_key` (sent
+  identically as `Idempotency-Key` on every attempt; generate one with
+  `generate_idempotency_key()`) or when `retry_non_idempotent=True` is set.
+  Tests can inject `sleeper` to avoid waiting. Non-retryable errors such as
+  `400`, `401`, and `403` fail immediately.
 - **Typed errors**: `ApiError` carries `status` and the stable API `code`
   (`unauthorized`, `forbidden`, `rate_limited`, `wasm`, `rpc`, and so on; unknown
   codes from newer servers are preserved verbatim), plus `message`, optional
@@ -48,7 +60,8 @@ Methods: `health`, `readiness`, `version`, `error_catalog`, `inspect`, `spec`,
   endpoints return `Page[T]` with `items`, `count`, `has_more`, and
   `next_cursor`. Unknown response fields are ignored for additive compatibility.
 - **Bounds**: artifacts larger than 64 MiB are rejected before encoding, and
-  response bodies are capped at 8 MiB by default.
+  response bodies are capped at 8 MiB by default. Oversized artifacts raise
+  `ConfigError`; oversized responses raise `ResponseTooLarge`.
 
 ## Example
 
