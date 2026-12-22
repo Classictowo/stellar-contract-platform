@@ -34,10 +34,11 @@ jobs:
     name: Build (${{ matrix.target }})
     needs: create-release
     runs-on: ${{ matrix.os }}
-    # The build job uploads release assets, which requires contents: write.
-    # Provenance is attested in a separate job with contents: read.
+    # Building and uploading workflow artifacts requires only contents: read.
+    # Release assets are published by the final `publish` job after verification
+    # and attestation succeed.
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -114,23 +115,7 @@ jobs:
             --target "${{ matrix.target }}" \
             --output "dist/${NAME}.cdx.json"
 
-      - name: Upload archive (Unix)
-        if: matrix.archive == 'tar.gz'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" dist/*.tar.gz dist/*.tar.gz.sha256 dist/*.cdx.json --clobber
-
-      - name: Upload archive (Windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: gh release upload $env:TAG --repo $env:GITHUB_REPOSITORY dist/*.zip dist/*.zip.sha256 dist/*.cdx.json --clobber
-
-      - name: Upload assets for attestation
+      - name: Upload assets for verification and attestation
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
@@ -144,6 +129,9 @@ jobs:
     permissions:
       contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -166,6 +154,35 @@ jobs:
             fi
             sha256sum -c "${archive}.sha256"
           done
+      - name: Check tag matches package versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            PYTHON=python3
+          else
+            PYTHON=python
+          fi
+          if ! output=$("$PYTHON" scripts/release-sbom.py --check-version "${GITHUB_REF_NAME}" 2>&1); then
+            echo "::error::$output"
+            exit 1
+          fi
+          echo "$output"
+      - name: Check SBOMs match archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            PYTHON=python3
+          else
+            PYTHON=python
+          fi
+          "$PYTHON" scripts/release-sbom.py --self-test
+          if ! output=$("$PYTHON" scripts/release-sbom.py --verify-dist dist --tag "${GITHUB_REF_NAME}" 2>&1); then
+            echo "::error::$output"
+            exit 1
+          fi
+          echo "$output"
 
   attest:
     name: Attest build provenance
@@ -183,6 +200,26 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: "dist/*"
+
+  publish:
+    name: Publish release assets
+    needs: [build, verify, attest]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Upload verified assets to the GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" dist/* --clobber
 
   image:
     name: Publish container image
