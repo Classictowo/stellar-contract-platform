@@ -2291,7 +2291,7 @@ fn audit_rules_lists_every_rule_in_text_and_json() {
         .stdout(predicate::str::contains(
             "artifact.memory64\tWARN\texperimental\t",
         ))
-        .stdout(predicate::str::contains("26 rules (15 experimental)"))
+        .stdout(predicate::str::contains("27 rules (15 experimental)"))
         .get_output()
         .stdout
         .clone();
@@ -2300,7 +2300,7 @@ fn audit_rules_lists_every_rule_in_text_and_json() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Audit rules:").not())
-        .stdout(predicate::str::contains("26 rules").not())
+        .stdout(predicate::str::contains("27 rules").not())
         .stdout(predicate::str::contains("artifact.no-code\tWARN\tstable"))
         .get_output()
         .stdout

@@ -192,7 +192,40 @@ fn classify_v6(ip: Ipv6Addr) -> AddressClass {
     if (segments[0] & 0xffc0) == 0xfe80 {
         return AddressClass::LinkLocal;
     }
+    if let Some(embedded) = embedded_ipv4(ip, segments) {
+        return classify_v4(embedded);
+    }
     AddressClass::Public
+}
+
+/// Extract the IPv4 address embedded by IPv6 transition prefixes.
+fn embedded_ipv4(ip: Ipv6Addr, segments: [u16; 8]) -> Option<Ipv4Addr> {
+    let octets = ip.octets();
+    // 6to4 `2002::/16` embeds IPv4 in bits 16..48.
+    if segments[0] == 0x2002 {
+        return Some(Ipv4Addr::new(octets[2], octets[3], octets[4], octets[5]));
+    }
+    // NAT64 well-known prefix `64:ff9b::/96`.
+    if segments[0] == 0x0064
+        && segments[1] == 0xff9b
+        && segments[2..6].iter().all(|&segment| segment == 0)
+    {
+        return Some(Ipv4Addr::new(
+            octets[12], octets[13], octets[14], octets[15],
+        ));
+    }
+    // IPv4-compatible `::/96`; `::` and `::1` are classified above.
+    if segments[..6].iter().all(|&segment| segment == 0) {
+        return Some(Ipv4Addr::new(
+            octets[12], octets[13], octets[14], octets[15],
+        ));
+    }
+    // Teredo `2001:0::/32`: the client IPv4 is obfuscated in the last 32 bits.
+    if segments[0] == 0x2001 && segments[1] == 0 {
+        let raw = u32::from_be_bytes([octets[12], octets[13], octets[14], octets[15]]);
+        return Some(Ipv4Addr::from(!raw));
+    }
+    None
 }
 
 fn normalize_host(host: &str) -> String {
@@ -243,6 +276,33 @@ mod tests {
         assert_eq!(classify(ip("::ffff:127.0.0.1")), AddressClass::Loopback);
         assert_eq!(classify(ip("::ffff:10.0.0.1")), AddressClass::Private);
         assert_eq!(classify(ip("::ffff:8.8.8.8")), AddressClass::Public);
+    }
+
+    #[test]
+    fn classifies_ipv4_embedded_ipv6_ranges() {
+        assert_eq!(classify(ip("64:ff9b::7f00:1")), AddressClass::Loopback);
+        assert_eq!(classify(ip("64:ff9b::a9fe:a9fe")), AddressClass::Metadata);
+        assert_eq!(classify(ip("64:ff9b::808:808")), AddressClass::Public);
+        assert_eq!(classify(ip("2002:7f00:1::")), AddressClass::Loopback);
+        assert_eq!(classify(ip("2002:0808:0808::")), AddressClass::Public);
+        assert_eq!(classify(ip("::7f00:1")), AddressClass::Loopback);
+        assert_eq!(classify(ip("::a9fe:a9fe")), AddressClass::Metadata);
+        assert_eq!(
+            classify(ip("2001:0:4136:e378:8000:63bf:80ff:fffe")),
+            AddressClass::Loopback
+        );
+    }
+
+    #[test]
+    fn policy_blocks_ipv4_embedded_ipv6_targets() {
+        let strict = SsrfPolicy::strict();
+        assert!(strict.validate("64:ff9b::7f00:1", 443).is_err());
+        assert!(strict.validate("2002:7f00:1::", 443).is_err());
+        assert!(strict.validate("::7f00:1", 443).is_err());
+
+        let local = SsrfPolicy::local();
+        assert!(local.validate("64:ff9b::a9fe:a9fe", 443).is_err());
+        assert!(local.validate("::1", 443).is_ok());
     }
 
     #[test]

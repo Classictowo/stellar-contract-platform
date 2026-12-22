@@ -37,7 +37,7 @@ keep anchors stable when renaming headings.
 
 | Id | Severity | Experimental | Rationale | Limitations |
 | -- | -------- | ------------ | --------- | ----------- |
-| <a id="spec.error"></a>`spec.error` | ERROR | no | Specification validation found an inconsistency: a duplicate function or type name, a reference to an unknown type, or more than one return type. | Mirrors `observatory_spec::validate`; it proves internal consistency only, not that the spec matches deployed behaviour. |
+| <a id="spec.error"></a>`spec.error` | ERROR | no | Specification validation found an inconsistency: a duplicate function or type name, a duplicate enum discriminant, a reference to an unknown type, or more than one return type. | Mirrors `observatory_spec::validate`; it proves internal consistency only, not that the spec matches deployed behaviour. |
 | <a id="spec.warning"></a>`spec.warning` | WARN | no | Specification validation found a warning, currently a duplicate event name. | Event payload shape is not validated. |
 | <a id="spec.info"></a>`spec.info` | WARN | no | Reserved for an informational specification issue. | No current check emits it. |
 | <a id="interface.empty"></a>`interface.empty` | WARN | yes | The interface declares no functions, types, or events, so there is nothing to inspect or call. | A stub or intermediate build artifact can legitimately be empty. |
@@ -49,7 +49,8 @@ keep anchors stable when renaming headings.
 | <a id="interface.duplicate-event"></a>`interface.duplicate-event` | ERROR | no | Two events with one name cannot be told apart by consumers. | Compares names only, not topics or payloads. |
 | <a id="function.empty-name"></a>`function.empty-name` | ERROR | no | A function with a blank name cannot be exported or called by name. | Checks the name after trimming whitespace. |
 | <a id="function.duplicate-param"></a>`function.duplicate-param` | WARN | yes | Duplicate parameter names confuse generated clients and documentation even though the ABI is positional. | Compares exact, non-empty names within one function. |
-| <a id="function.unknown-type"></a>`function.unknown-type` | ERROR | no | A parameter references a user-defined type with no definition, so the call ABI cannot be resolved. | Checks parameter types only; return and event types are covered by `spec.error`. |
+| <a id="function.unknown-type"></a>`function.unknown-type` | ERROR | no | A parameter or return type references a user-defined type with no definition, so the call ABI cannot be resolved. | Checks function signatures only; type and event declarations are covered by `type.unknown-type`. |
+| <a id="type.unknown-type"></a>`type.unknown-type` | ERROR | no | A struct field, union case, or event parameter references a user-defined type with no definition, so the declaration cannot be resolved. | Checks declared type references only; unknown types in function signatures are reported by `function.unknown-type`. |
 | <a id="event.too-many-prefix-topics"></a>`event.too-many-prefix-topics` | ERROR | no | A Soroban event may declare at most two prefix topics; more cannot be emitted by a conforming contract. | Static declaration check; runtime topic counts are never observed. |
 | <a id="type.duplicate-field"></a>`type.duplicate-field` | WARN | yes | A struct with duplicate field names is almost certainly a code-generation bug, although the XDR encoding remains decodable. | Compares names only, not field types or order. |
 | <a id="type.duplicate-case"></a>`type.duplicate-case` | WARN | yes | Duplicate union or enum case names break name-based matching, even though numeric encodings may still be distinct. | Compares names only, not the numeric values. |
