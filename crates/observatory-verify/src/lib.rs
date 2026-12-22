@@ -1372,7 +1372,7 @@ pub fn verify_interface_with_source_and_deployed<S: DeployedCodeSource>(
     artifact: VerificationResult,
     source: &S,
 ) -> Result<(InterfaceVerification, Option<ContractInterface>)> {
-    let local_interface = ContractInterface::from_wasm(local_wasm).ok();
+    let (local_interface, local_spec_error) = extract_interface(local_wasm);
     let deployed_wasm = match &artifact.deployed_wasm_hash {
         Some(hash) => source.deployed_wasm(hash)?,
         None => None,
@@ -1381,9 +1381,10 @@ pub fn verify_interface_with_source_and_deployed<S: DeployedCodeSource>(
         artifact.deployed_wasm_hash.as_deref(),
         deployed_wasm.as_deref(),
     );
-    let deployed_interface = deployed_wasm
-        .as_deref()
-        .and_then(|bytes| ContractInterface::from_wasm(bytes).ok());
+    let (deployed_interface, deployed_spec_error) = match deployed_wasm.as_deref() {
+        Some(bytes) => extract_interface(bytes),
+        None => (None, None),
+    };
 
     let local_fingerprint = local_interface
         .as_ref()
@@ -1394,23 +1395,40 @@ pub fn verify_interface_with_source_and_deployed<S: DeployedCodeSource>(
         .map(ContractInterface::fingerprint)
         .transpose()?;
 
-    let (interface_match, detail) = match (&local_fingerprint, &deployed_fingerprint) {
-        (Some(local), Some(deployed)) if local == deployed => (
-            Some(true),
-            "local and deployed interfaces are identical".to_string(),
-        ),
-        (Some(_), Some(_)) => (
-            Some(false),
-            "local and deployed interfaces differ".to_string(),
-        ),
-        (None, _) => (
+    let (interface_match, detail) = match (&local_spec_error, &deployed_spec_error) {
+        (Some(local), Some(deployed)) => (
             None,
-            "local artifact has no contract specification to compare".to_string(),
+            format!(
+                "local artifact contract specification is invalid: {local}; \
+                 deployed contract specification is invalid: {deployed}"
+            ),
         ),
-        (Some(_), None) => (
+        (Some(error), None) => (
             None,
-            "deployed code could not be fetched or has no contract specification".to_string(),
+            format!("local artifact contract specification is invalid: {error}"),
         ),
+        (None, Some(error)) => (
+            None,
+            format!("deployed contract specification is invalid: {error}"),
+        ),
+        (None, None) => match (&local_fingerprint, &deployed_fingerprint) {
+            (Some(local), Some(deployed)) if local == deployed => (
+                Some(true),
+                "local and deployed interfaces are identical".to_string(),
+            ),
+            (Some(_), Some(_)) => (
+                Some(false),
+                "local and deployed interfaces differ".to_string(),
+            ),
+            (None, _) => (
+                None,
+                "local artifact has no contract specification to compare".to_string(),
+            ),
+            (Some(_), None) => (
+                None,
+                "deployed code could not be fetched or has no contract specification".to_string(),
+            ),
+        },
     };
 
     let (interface_diff, compatibility) = match (&local_interface, &deployed_interface) {
@@ -1437,6 +1455,19 @@ pub fn verify_interface_with_source_and_deployed<S: DeployedCodeSource>(
     ))
 }
 
+/// Extract a contract interface, distinguishing an absent spec section from a
+/// present-but-invalid one.
+fn extract_interface(wasm: &[u8]) -> (Option<ContractInterface>, Option<String>) {
+    match observatory_wasm::extract_custom_section(wasm, observatory_wasm::CONTRACT_SPEC_SECTION) {
+        Ok(None) => (None, None),
+        Ok(Some(section)) => match ContractInterface::from_spec_bytes(&section) {
+            Ok(interface) => (Some(interface), None),
+            Err(error) => (None, Some(error.to_string())),
+        },
+        Err(error) => (None, Some(error.to_string())),
+    }
+}
+
 fn parse_stream<T: ReadXdr>(bytes: &[u8]) -> Result<Vec<T>> {
     let mut limited = Limited::new(Cursor::new(bytes), Limits::none());
     let mut entries = Vec::new();
@@ -1459,7 +1490,10 @@ mod tests {
     use super::*;
     use observatory_rpc::{Endpoint, MockTransport};
     use observatory_testutil::spec::spec_function;
-    use observatory_testutil::{custom_section, minimal_module, module_with_spec};
+    use observatory_testutil::{
+        custom_section, minimal_module, module_with_custom_section, module_with_spec,
+        CONTRACT_SPEC_SECTION,
+    };
     use serde_json::json;
     use stellar_xdr::{
         ContractCodeCostInputs, ContractCodeEntry, ContractCodeEntryExt, ContractCodeEntryV1,
@@ -2165,6 +2199,63 @@ mod tests {
             observatory_compat::CompatibilityStatus::Incompatible
         );
         assert_eq!(result.source_verification, "not_performed");
+    }
+
+    #[test]
+    fn local_corrupt_spec_is_reported_invalid() {
+        let corrupt = module_with_custom_section(CONTRACT_SPEC_SECTION, &[0, 0, 0]);
+        let deployed = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
+        let result = verify_interface_with_source(
+            &corrupt,
+            artifact_for(&corrupt),
+            &MockSource(Some(deployed)),
+        )
+        .unwrap();
+        assert_eq!(result.interface_match, None);
+        assert!(
+            result.detail.contains("local artifact"),
+            "{}",
+            result.detail
+        );
+        assert!(result.detail.contains("invalid"), "{}", result.detail);
+        assert!(
+            result.detail.contains("truncated spec entry"),
+            "{}",
+            result.detail
+        );
+    }
+
+    #[test]
+    fn deployed_corrupt_spec_is_reported_invalid() {
+        let local = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
+        let corrupt = module_with_custom_section(CONTRACT_SPEC_SECTION, &[0, 0, 0]);
+        let result =
+            verify_interface_with_source(&local, artifact_for(&local), &MockSource(Some(corrupt)))
+                .unwrap();
+        assert_eq!(result.interface_match, None);
+        assert!(result.detail.contains("deployed"), "{}", result.detail);
+        assert!(result.detail.contains("invalid"), "{}", result.detail);
+        assert!(
+            result.detail.contains("truncated spec entry"),
+            "{}",
+            result.detail
+        );
+    }
+
+    #[test]
+    fn absent_spec_keeps_no_contract_specification_detail() {
+        let local = minimal_module();
+        let deployed = module_with_spec(&[spec_function("hello", &[], Some(ScSpecTypeDef::Bool))]);
+        let result =
+            verify_interface_with_source(&local, artifact_for(&local), &MockSource(Some(deployed)))
+                .unwrap();
+        assert_eq!(result.interface_match, None);
+        assert!(
+            result.detail.contains("no contract specification"),
+            "{}",
+            result.detail
+        );
+        assert!(!result.detail.contains("invalid"), "{}", result.detail);
     }
 
     #[test]

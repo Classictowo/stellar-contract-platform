@@ -601,29 +601,11 @@ impl<T: Transport> RpcClient<T> {
             .ok_or_else(|| {
                 ObservatoryError::rpc("getLedgerEntries response had no entries array")
             })?;
-        Ok(entries
+        entries
             .iter()
-            .map(|entry| LedgerEntryResult {
-                key: entry
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                xdr: entry
-                    .get("xdr")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                last_modified_ledger_seq: entry
-                    .get("lastModifiedLedgerSeq")
-                    .and_then(Value::as_u64)
-                    .map(|value| value as u32),
-                live_until_ledger_seq: entry
-                    .get("liveUntilLedgerSeq")
-                    .and_then(Value::as_u64)
-                    .map(|value| value as u32),
-            })
-            .collect())
+            .enumerate()
+            .map(|(index, entry)| parse_ledger_entry(index, entry))
+            .collect()
     }
 
     /// Fetch one contract-data ledger entry.
@@ -719,6 +701,41 @@ impl<T: Transport> RpcClient<T> {
                 .map(|value| value as u32),
         })
     }
+}
+
+fn parse_ledger_entry(index: usize, entry: &Value) -> Result<LedgerEntryResult> {
+    let string_field = |name: &str| {
+        entry
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                ObservatoryError::decode(format!(
+                    "invalid getLedgerEntries entry {index}: missing or non-string `{name}` field"
+                ))
+            })
+    };
+    let sequence_field = |name: &str| -> Result<Option<u32>> {
+        let Some(value) = entry.get(name).filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        let raw = value.as_u64().ok_or_else(|| {
+            ObservatoryError::decode(format!(
+                "invalid getLedgerEntries entry {index}: `{name}` must be a non-negative integer"
+            ))
+        })?;
+        u32::try_from(raw).map(Some).map_err(|_| {
+            ObservatoryError::decode(format!(
+                "invalid getLedgerEntries entry {index}: `{name}` exceeds u32::MAX"
+            ))
+        })
+    };
+    Ok(LedgerEntryResult {
+        key: string_field("key")?,
+        xdr: string_field("xdr")?,
+        last_modified_ledger_seq: sequence_field("lastModifiedLedgerSeq")?,
+        live_until_ledger_seq: sequence_field("liveUntilLedgerSeq")?,
+    })
 }
 
 fn validate_contract_id(input: &str) -> Result<()> {
@@ -892,6 +909,76 @@ mod tests {
             client.endpoint,
             Endpoint::parse("https://example.org").unwrap()
         );
+    }
+
+    #[test]
+    fn get_ledger_entries_decodes_strictly() {
+        let key = vec!["key".to_string()];
+
+        let missing_xdr = MockTransport::new().with_result(
+            "getLedgerEntries",
+            json!({ "entries": [
+                { "key": "k", "xdr": "x" },
+                { "key": "k" }
+            ] }),
+        );
+        let client = RpcClient::new(Endpoint::parse("https://example.org").unwrap(), missing_xdr);
+        let error = client.get_ledger_entries(&key).unwrap_err();
+        assert!(matches!(error, ObservatoryError::Decode(_)), "{error:?}");
+        assert!(error.to_string().contains("xdr"), "{error}");
+        assert!(error.to_string().contains("1"), "{error}");
+
+        let missing_key = MockTransport::new()
+            .with_result("getLedgerEntries", json!({ "entries": [{ "xdr": "x" }] }));
+        let client = RpcClient::new(Endpoint::parse("https://example.org").unwrap(), missing_key);
+        let error = client.get_ledger_entries(&key).unwrap_err();
+        assert!(matches!(error, ObservatoryError::Decode(_)), "{error:?}");
+        assert!(error.to_string().contains("key"), "{error}");
+        assert!(error.to_string().contains("0"), "{error}");
+
+        let overflow = MockTransport::new().with_result(
+            "getLedgerEntries",
+            json!({ "entries": [
+                { "key": "k", "xdr": "x", "lastModifiedLedgerSeq": 4294967296u64 }
+            ] }),
+        );
+        let client = RpcClient::new(Endpoint::parse("https://example.org").unwrap(), overflow);
+        let error = client.get_ledger_entries(&key).unwrap_err();
+        assert!(matches!(error, ObservatoryError::Decode(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("lastModifiedLedgerSeq"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("0"), "{error}");
+
+        let overflow_live = MockTransport::new().with_result(
+            "getLedgerEntries",
+            json!({ "entries": [
+                { "key": "k", "xdr": "x", "liveUntilLedgerSeq": 4294967296u64 }
+            ] }),
+        );
+        let client = RpcClient::new(
+            Endpoint::parse("https://example.org").unwrap(),
+            overflow_live,
+        );
+        let error = client.get_ledger_entries(&key).unwrap_err();
+        assert!(matches!(error, ObservatoryError::Decode(_)), "{error:?}");
+        assert!(error.to_string().contains("liveUntilLedgerSeq"), "{error}");
+
+        let valid = MockTransport::new().with_result(
+            "getLedgerEntries",
+            json!({ "entries": [
+                { "key": "k", "xdr": "x", "lastModifiedLedgerSeq": 7, "liveUntilLedgerSeq": 8 }
+            ] }),
+        );
+        let client = RpcClient::new(Endpoint::parse("https://example.org").unwrap(), valid);
+        let entries = client.get_ledger_entries(&key).unwrap();
+        assert_eq!(entries[0].last_modified_ledger_seq, Some(7));
+        assert_eq!(entries[0].live_until_ledger_seq, Some(8));
+
+        let empty = MockTransport::new().with_result("getLedgerEntries", json!({ "entries": [] }));
+        let client = RpcClient::new(Endpoint::parse("https://example.org").unwrap(), empty);
+        assert!(client.get_ledger_entries(&key).unwrap().is_empty());
     }
 
     #[test]

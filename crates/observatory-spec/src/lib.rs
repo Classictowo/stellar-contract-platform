@@ -347,12 +347,14 @@ pub fn validate(spec: &ContractSpec) -> Vec<SpecIssue> {
         for case in &item.cases {
             check_name_length(&mut issues, "enum case", &case.name);
         }
+        check_enum_discriminants(&mut issues, "enum", &item.name, &item.cases);
     }
     for item in &spec.error_enums {
         check_name_length(&mut issues, "error enum", &item.name);
         for case in &item.cases {
             check_name_length(&mut issues, "error case", &case.name);
         }
+        check_enum_discriminants(&mut issues, "error enum", &item.name, &item.cases);
     }
     for event in &spec.events {
         check_name_length(&mut issues, "event", &event.name);
@@ -377,6 +379,30 @@ fn check_name_length(issues: &mut Vec<SpecIssue>, kind: &str, name: &str) {
                 name.len()
             ),
         });
+    }
+}
+
+/// Report duplicated discriminant values within one enum.
+fn check_enum_discriminants(
+    issues: &mut Vec<SpecIssue>,
+    kind: &str,
+    name: &str,
+    cases: &[SpecEnumCase],
+) {
+    let mut seen = std::collections::BTreeMap::new();
+    let mut reported = std::collections::BTreeSet::new();
+    for case in cases {
+        if let Some(first) = seen.insert(case.value, case.name.as_str()) {
+            if reported.insert(case.value) {
+                issues.push(SpecIssue {
+                    severity: SpecSeverity::Error,
+                    message: format!(
+                        "{kind} `{name}` has duplicate discriminant value {} (cases `{first}` and `{}`)",
+                        case.value, case.name
+                    ),
+                });
+            }
+        }
     }
 }
 
@@ -477,7 +503,7 @@ fn event_data_format(format: &ScSpecEventDataFormat) -> &'static str {
 mod tests {
     use super::*;
     use observatory_testutil::spec::{
-        spec_enum, spec_event, spec_function, spec_struct, spec_union, ty_udt,
+        spec_enum, spec_error_enum, spec_event, spec_function, spec_struct, spec_union, ty_udt,
     };
     use observatory_testutil::{encode_spec_entries, module_with_spec};
     use stellar_xdr::{ScSpecEventParamLocationV0, ScSpecTypeDef, ScSpecTypeOption};
@@ -664,6 +690,39 @@ mod tests {
                 && issue.message.contains("maximum is 32")
                 && issue.message.contains("function name")
         }));
+    }
+
+    #[test]
+    fn validation_flags_duplicate_enum_discriminants() {
+        let spec = normalize(vec![
+            spec_enum("Status", &[("Active", 0), ("Enabled", 0)]),
+            spec_error_enum("Failure", &[("First", 7), ("Second", 7)]),
+        ]);
+        let issues = validate(&spec);
+        assert!(
+            issues.iter().any(|issue| {
+                issue.severity == SpecSeverity::Error
+                    && issue.message.contains("Status")
+                    && issue.message.contains('0')
+            }),
+            "missing enum discriminant issue: {issues:?}"
+        );
+        assert!(
+            issues.iter().any(|issue| {
+                issue.severity == SpecSeverity::Error
+                    && issue.message.contains("Failure")
+                    && issue.message.contains('7')
+            }),
+            "missing error enum discriminant issue: {issues:?}"
+        );
+
+        let clean = normalize(vec![
+            spec_enum("Status", &[("Active", 0), ("Paused", 1)]),
+            spec_error_enum("Failure", &[("First", 1), ("Second", 2)]),
+        ]);
+        assert!(validate(&clean)
+            .iter()
+            .all(|issue| issue.severity != SpecSeverity::Error));
     }
 
     #[test]
