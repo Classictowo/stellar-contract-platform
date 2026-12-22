@@ -66,8 +66,11 @@ interfaces match, `7` when they differ, `8` when unknown.
 
 The comparison is transport-independent: `verify_interface_with_source` accepts
 a `DeployedCodeSource`, which tests use to inject match, mismatch, and missing
-code. Live fetching remains blocked on issue #14; the shipped CLI reads deployed
-code only through deterministic RPC fixtures.
+code. The shipped CLI reads deployed code through fixtures by default; a build
+with `--features live` can fetch the same entries from `--rpc-url`, configured
+`rpc.endpoint`, or the resolved network default, applying endpoint validation
+and the SSRF policy before any request. Default builds reject fixture-less RPC
+usage with a usage error (exit `2`).
 
 ```bash
 stellar-contract-platform verify interface contract.wasm \

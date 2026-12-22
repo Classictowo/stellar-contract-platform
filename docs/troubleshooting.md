@@ -33,10 +33,13 @@ tool refuses to claim compatibility.
 The deployment data was insufficient: no instance entry, or the contract is not
 WASM-backed. Confirm the contract id and the RPC fixture.
 
-## `deployment` says the live transport is unavailable
+## A command reports that the live RPC transport is not enabled
 
-This build ships only a deterministic fixture transport. Provide
-`--rpc-fixture`. A live HTTP transport is tracked as future work.
+This build was compiled without the CLI `live` feature, so it ships only the
+deterministic fixture transport. Pass `--rpc-fixture <FILE>`, or rebuild with
+`cargo build -p observatory-cli --features live` to use `--rpc-url`, configured
+`rpc.endpoint`, or the network default. Without the feature, supplying only
+`--rpc-url` is a usage error (exit `2`) and no network request is made.
 
 ## JSON mode prints an error object
 
@@ -115,11 +118,13 @@ is emitted, and fix unknown type references flagged by `spec` validation.
 
 ### `rpc` (exit `3`)
 
-**Cause:** The RPC fixture is malformed, or a (future) live transport failed to
-connect or returned a JSON-RPC error. The typed `RpcError` preserves the raw
-code and classifies standard JSON-RPC codes.
+**Cause:** The RPC fixture is malformed, or a live transport (built with
+`--features live`) failed to connect or returned a JSON-RPC error. The typed
+`RpcError` preserves the raw code and classifies standard JSON-RPC codes.
 
-**Remedy:** Regenerate the fixture, or inspect the preserved raw code. See
+**Remedy:** Regenerate the fixture, or inspect the preserved raw code. If a live
+endpoint is rejected by the SSRF policy, use a public HTTPS endpoint (loopback
+`http` is allowed only as a local development affordance). See
 [`docs/rpc-errors.md`](rpc-errors.md) for the classification table.
 
 ### `verification` (exit `8`)

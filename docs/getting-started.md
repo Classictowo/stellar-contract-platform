@@ -18,7 +18,8 @@ The binary is `target/release/stellar-contract-platform`.
 stellar-contract-platform doctor
 ```
 
-`doctor` prints capabilities, the active RPC transport (fixture/mock only), and
+`doctor` prints capabilities, the active RPC transport capability (fixture/mock
+only by default; live HTTP when built with `--features live`), and
 known networks.
 
 ## Inspect an artifact

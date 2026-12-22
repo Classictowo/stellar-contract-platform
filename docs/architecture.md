@@ -73,7 +73,7 @@ WASM bytes ──► observatory-wasm ──► WasmReport
                                         ▼
                                    observatory-compat ──► CompatibilityAssessment
 
-RPC fixture ──► observatory-rpc ──► observatory-deployment ──► DeploymentInfo
+RPC fixture or live URL ──► observatory-rpc ──► observatory-deployment ──► DeploymentInfo
                                              │
                                              ▼
                                      observatory-verify ──► VerificationResult
@@ -99,8 +99,10 @@ RPC fixture ──► observatory-rpc ──► observatory-deployment ──►
   [interface schema versioning](interface-schema-versioning.md).
 - **Offline by default.** No unit test touches the network. The RPC layer is
   transport-agnostic, ships a deterministic mock/fixture transport, and keeps
-  the live HTTPS transport behind the opt-in `live` feature; the CLI still
-  requires fixtures for deployment and verification commands.
+  the live HTTPS transport behind the opt-in `live` feature. The CLI's `live`
+  feature is also off by default; without it, deployment/verify/events RPC
+  commands require fixtures, and with it they select fixture or live transport
+  through one dispatcher and apply endpoint validation and `SsrfPolicy`.
 - **Machine-readable first.** Every report is wrapped in a versioned envelope,
   with JSON Schemas under [`docs/schemas/`](schemas/README.md).
 
@@ -117,8 +119,9 @@ Each of these decisions has a recorded rationale and history in the
 
 - `observatory-rpc::Transport` is implemented by `MockTransport` and the
   feature-gated `HttpTransport` (`live` feature; see
-  [deployment.md](deployment.md#live-https-transport)); additional providers can
-  implement the same trait.
+  [deployment.md](deployment.md#live-https-transport)); the CLI wraps both in a
+  small dispatcher enum so commands stay transport-agnostic. Additional
+  providers can implement the same trait.
 - Add diff/compat rules by extending `observatory-compat` policy.
 - Add audit rules in `observatory-audit` and register them in `docs/security.md`.
 - Add output formats by extending `observatory-output` and, for CLI reports,
@@ -139,14 +142,14 @@ limits confirmed by that evidence.
 | Interface model | Implemented | `observatory-interface`; [interface schema versioning](interface-schema-versioning.md); [`interface.schema.json`](schemas/interface.schema.json) | — |
 | Interface diff | Implemented | `observatory-diff`, including heuristic rename detection and `--markdown`; [interface-diff.md](interface-diff.md) | Rename pairing is heuristic (only unambiguous identical-shape pairs). |
 | Compatibility | Implemented | `observatory-compat`, including policy files via `--policy-file`; [compatibility.md](compatibility.md) | — |
-| Events | Implemented | `observatory-events`: fixture, raw `ContractEvent` XDR, and mock `getEvents` pages; [events.md](events.md) | CLI reads events only from fixtures; no live event fetch. |
-| RPC abstraction and live transport | Implemented (`live` feature) | `observatory-rpc`: `Transport`, `MockTransport`, retry policy, SSRF policy, feature-gated `HttpTransport`; [deployment.md](deployment.md#live-https-transport) | Live transport is off by default and not wired into CLI commands. |
-| Deployment inspection | Implemented (fixture CLI; live transport in library) | `observatory-deployment`; [deployment.md](deployment.md) | CLI requires `--rpc-fixture`; live deployed-code retrieval is not wired in. |
-| Verification | Implemented (artifact hash and interface comparison) | `observatory-verify`: `verify artifact`, `verify interface` (via `DeployedCodeSource`), metadata comparison, `ci.fail_on`; [verification.md](verification.md); [configuration.md](configuration.md) | CLI reads deployed code only through fixtures; never claims source-level verification. |
+| Events | Implemented | `observatory-events`: fixture, raw `ContractEvent` XDR, and mock `getEvents` pages; [events.md](events.md) | Live `getEvents` fetch requires rebuilding the CLI with `--features live`; default builds remain fixture-only. |
+| RPC abstraction and live transport | Implemented (`live` feature) | `observatory-rpc`: `Transport`, `MockTransport`, retry policy, SSRF policy, feature-gated `HttpTransport`; `observatory-cli` forwards its off-by-default `live` feature; [deployment.md](deployment.md#live-https-transport) | Live transport is off by default and must be enabled at build time with `--features live`. |
+| Deployment inspection | Implemented (fixture or opt-in live CLI) | `observatory-deployment`; [deployment.md](deployment.md) | Default builds require `--rpc-fixture`; live deployed-code retrieval requires `--features live` and validates endpoint/SSRF policy before requests. |
+| Verification | Implemented (artifact hash and interface comparison) | `observatory-verify`: `verify artifact`, `verify interface` (via `DeployedCodeSource`), metadata comparison, `ci.fail_on`; [verification.md](verification.md); [configuration.md](configuration.md) | Default builds read deployed code only through fixtures; `verify batch` remains fixture-backed; never claims source-level verification. |
 | Reproducibility metadata | Implemented (parse/compare, dependencies, minimal SBOM) | `observatory-verify` and CLI `repro`; [reproducibility.md](reproducibility.md) | No rebuild workflow; source reproducibility is reported as `not_performed`. |
 | Security heuristics | Implemented (bounded, configurable) | `observatory-audit`: rule registry, allow-list/severity config, baseline suppressions, SARIF; [security.md](security.md) | They are heuristics, not an audit or certification; more rules and a false-positive corpus remain roadmap work. |
 | JSON reports and schemas | Implemented | `observatory-output`; [schemas/README.md](schemas/README.md); [schema-versioning.md](schema-versioning.md) | — |
-| CLI | Implemented | `observatory-cli`: inspection, spec, events, diff/compat, fingerprint, deployment, verify, repro, config, api, schema, completions; [cli.md](cli.md) | Deployment/verification commands remain fixture-backed. |
+| CLI | Implemented | `observatory-cli`: inspection, spec, events, diff/compat, fingerprint, deployment, verify, repro, config, api, schema, completions; [cli.md](cli.md) | Live RPC requires the opt-in `live` feature; `verify batch` remains fixture-backed. |
 | REST API | Implemented (local/test-grade adapter) | `observatory-api`: `/api/v1` routes, metrics, jobs, keys, audit events, webhook endpoints, pagination, idempotency; [API.md](API.md) | Bundled HTTP/1.1 adapter is not a hardened edge server; deployment/verify routes over live RPC are not included. |
 | Authentication | Implemented (API keys, scopes) | `observatory-platform` auth/store; [API.md](API.md#authentication) | Default store is in memory; `FileKeyStore` is opt-in and there are no user accounts. |
 | Authorization (RBAC) | Implemented | `observatory-platform` rbac; [API.md](API.md#authorization) | Role-based with optional scopes; no per-resource ACLs. |
@@ -158,7 +161,7 @@ limits confirmed by that evidence.
 | Configuration | Implemented | `observatory-platform` project/config; `observatory-cli config show`; [configuration.md](configuration.md) | Deliberately small `OBSERVATORY_*` override set; no config-file writer. |
 | GitHub Action | Implemented | `.github/actions/observatory` (`inspect`, `diff`, `compat`); [ci.md](ci.md#github-action) | Three commands only; not a security audit or certification. |
 | Fuzzing | Implemented (three targets) | `fuzz/` (`spec_parse`, `wasm_inspect`, `interface_diff`) and scheduled `Fuzz smoke` workflow; [testing.md](testing.md#fuzzing) | Separate nightly `cargo-fuzz` crate; no event-parser target yet. |
-| Live RPC | Partial (library only) | `observatory-rpc/src/live.rs` behind the `live` feature, with endpoint validation and `SsrfPolicy`; [deployment.md](deployment.md#live-https-transport) | CLI `deployment`/`verify` commands still require fixtures. |
+| Live RPC | Implemented (opt-in) | `observatory-rpc/src/live.rs` behind `live`, with endpoint validation and `SsrfPolicy`; CLI `deployment inspect`, `verify artifact`, `verify interface`, and `events` wire it when built with `--features live`; [deployment.md](deployment.md#live-https-transport) | Off by default; API and `verify batch` remain fixture-backed. |
 
 ## Platform layer
 

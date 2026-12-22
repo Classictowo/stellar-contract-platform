@@ -57,12 +57,12 @@ reporting.
 
 | STRIDE | Threat | Existing control |
 | --- | --- | --- |
-| Spoofing | Wrong network/profile or RPC fixture makes output look authoritative. | Network labels are explicit; fixtures are opt-in and documented as untrusted; endpoint validation runs on config and `--rpc-url` ([deployment.md](deployment.md#endpoint-validation-and-trust)). |
+| Spoofing | Wrong network/profile or RPC fixture makes output look authoritative. | Network labels are explicit; fixtures are opt-in and documented as untrusted; endpoint validation runs on config, `--rpc-url`, and live transport creation, and live endpoints are subject to `SsrfPolicy` before any request ([deployment.md](deployment.md#endpoint-validation-and-trust)). |
 | Tampering | Oversized or hostile file/stdin input exhausts memory or crashes the process. | Bounded reads (`observatory_core::limits::read_bounded`, `MAX_WASM_BYTES`), structured errors, deterministic exit codes ([limits.rs](../crates/observatory-core/src/limits.rs), [ADR-0004](adr/0004-bounded-parsing.md)). |
 | Repudiation | CI output cannot be tied to a decision. | Machine-readable report envelopes, stable exit codes, deterministic ordering, optional SARIF ([security.md](security.md#sarif-output)). |
 | Information disclosure | Secrets in errors or URLs leak to logs. | Constructors redact secrets via `redact_secrets`, which masks URL userinfo, Bearer/Basic values, common secret parameters, and `sco_` tokens ([error.rs](../crates/observatory-core/src/error.rs)). |
 | Denial of service | Huge inputs or deep parsing stall CI. | Per-input size limits and entry bounds in `observatory-core/src/limits.rs`; fuzz targets under `fuzz/`. |
-| Elevation of privilege | CLI is pointed at untrusted live RPC. | Live transport is feature-gated (`live`, off by default) and not wired into CLI commands; deployment/verify commands require fixtures ([architecture.md](architecture.md), [deployment.md](deployment.md)). |
+| Elevation of privilege | CLI is pointed at untrusted live RPC. | Live transport is feature-gated (`live`, off by default) and opt-in at build time; default builds reject fixture-less `--rpc-url`/`--network` use with a usage error. Live builds validate the endpoint and apply `SsrfPolicy` before every request, never follow redirects, ignore environment proxies, and bound timeouts/response size ([architecture.md](architecture.md), [deployment.md](deployment.md#using-the-live-transport-from-the-cli)). |
 
 ### Parsing pipeline (`observatory-wasm`, `observatory-spec`, `observatory-events`, `observatory-audit`)
 
@@ -170,9 +170,10 @@ reporting.
 - **Heuristics are not a security audit.** `inspect --security` checks
   structural inconsistencies only; it does not prove a contract is safe and
   does not replace an audit ([security.md](security.md)).
-- **Fixture results are not live-network evidence.** Deployment and verification
-  commands use fixtures in this build; a fixture is untrusted input when it
-  comes from an external source ([deployment.md](deployment.md#trust-model)).
+- **Fixture results are not live-network evidence.** Fixture transport remains
+  the default and is untrusted input when it comes from an external source; live
+  results depend on the unauthenticated endpoint and carry the DNS-rebinding
+  risk above ([deployment.md](deployment.md#trust-model)).
 
 ## Non-goals
 
@@ -211,8 +212,9 @@ reporting.
   records.
 - **Network exposure.** Bind the API to loopback or a private interface behind
   the proxy; configure CORS origins explicitly (default denies all). Keep the
-  RPC `live` feature off unless needed; when enabled, use HTTPS endpoints and
-  the strict SSRF policy, and keep the CLI fixture-backed.
+  RPC and CLI `live` features off unless needed; when enabled, use HTTPS
+  endpoints. Loopback endpoints select the local SSRF policy as a development
+  affordance; all other hosts use the strict policy before every request.
 - **Input handling.** Treat all artifacts, fixtures, config files, and RPC
   responses as untrusted; keep the documented size/entry limits and connection
   limits in place.
