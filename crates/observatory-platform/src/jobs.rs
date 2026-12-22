@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 pub const MAX_JOBS: usize = 10_000;
 /// Maximum attempts accepted for one job.
 pub const MAX_ATTEMPTS: u32 = 10;
+/// Terminal jobs older than this are pruned on enqueue.
+pub const TERMINAL_RETENTION_SECS: u64 = 3_600;
 
 /// Lifecycle state of a job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,17 +67,75 @@ pub struct JobQueue {
     idempotency: BTreeMap<String, String>,
     next_id: u64,
     max_concurrency: usize,
+    max_jobs: usize,
 }
 
 impl JobQueue {
     /// Create a queue allowing at most `max_concurrency` running jobs.
     #[must_use]
     pub fn new(max_concurrency: usize) -> Self {
+        Self::with_limits(max_concurrency, MAX_JOBS)
+    }
+
+    /// Create a queue with explicit concurrency and retained-job limits.
+    #[must_use]
+    pub fn with_limits(max_concurrency: usize, max_jobs: usize) -> Self {
         JobQueue {
             jobs: BTreeMap::new(),
             idempotency: BTreeMap::new(),
             next_id: 0,
             max_concurrency: max_concurrency.max(1),
+            max_jobs: max_jobs.max(1),
+        }
+    }
+
+    /// Remove expired terminal jobs, then evict the oldest terminal jobs while
+    /// the queue is at capacity. Active jobs are never evicted.
+    pub fn prune_terminal(&mut self, now: u64) -> usize {
+        let cutoff = now.saturating_sub(TERMINAL_RETENTION_SECS);
+        let expired: Vec<String> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                is_terminal(job.state)
+                    && job
+                        .finished_at
+                        .is_some_and(|finished_at| finished_at < cutoff)
+            })
+            .map(|job| job.id.clone())
+            .collect();
+        let mut removed = 0;
+        for id in expired {
+            self.remove_job(&id);
+            removed += 1;
+        }
+        while self.jobs.len() >= self.max_jobs {
+            let oldest = self
+                .jobs
+                .values()
+                .filter(|job| is_terminal(job.state))
+                .min_by_key(|job| (job.finished_at.unwrap_or(job.created_at), &job.id))
+                .map(|job| job.id.clone());
+            let Some(id) = oldest else {
+                break;
+            };
+            self.remove_job(&id);
+            removed += 1;
+        }
+        removed
+    }
+
+    fn remove_job(&mut self, id: &str) {
+        if let Some(job) = self.jobs.remove(id) {
+            if let Some(key) = job.idempotency_key {
+                if self
+                    .idempotency
+                    .get(&key)
+                    .is_some_and(|mapped| mapped == id)
+                {
+                    self.idempotency.remove(&key);
+                }
+            }
         }
     }
 
@@ -102,7 +162,8 @@ impl JobQueue {
                 return Ok(existing.clone());
             }
         }
-        if self.jobs.len() >= MAX_JOBS {
+        self.prune_terminal(now);
+        if self.jobs.len() >= self.max_jobs {
             return Err(ObservatoryError::invalid("job queue is full"));
         }
 
@@ -199,10 +260,10 @@ impl JobQueue {
         }
     }
 
-    /// Cancel a queued job.
+    /// Cancel a queued or running job.
     pub fn cancel(&mut self, id: &str, now: u64) -> bool {
         match self.jobs.get_mut(id) {
-            Some(job) if job.state == JobState::Queued => {
+            Some(job) if matches!(job.state, JobState::Queued | JobState::Running) => {
                 job.state = JobState::Cancelled;
                 job.finished_at = Some(now);
                 true
@@ -210,6 +271,13 @@ impl JobQueue {
             _ => false,
         }
     }
+}
+
+fn is_terminal(state: JobState) -> bool {
+    matches!(
+        state,
+        JobState::Succeeded | JobState::Failed | JobState::Cancelled
+    )
 }
 
 #[cfg(test)]
@@ -240,6 +308,52 @@ mod tests {
         let stored = queue.job(&job.id).unwrap();
         assert_eq!(stored.state, JobState::Failed);
         assert_eq!(stored.error.as_deref(), Some("boom again"));
+    }
+
+    #[test]
+    fn terminal_jobs_are_pruned_at_capacity_and_idempotency_is_cleaned() {
+        let mut queue = JobQueue::with_limits(1, 3);
+        let running = queue.enqueue("analysis", None, Some(1), 1).unwrap();
+        assert_eq!(queue.start_next(2).unwrap().id, running.id);
+        let first = queue.enqueue("analysis", Some("k1"), None, 3).unwrap();
+        assert!(queue.cancel(&first.id, 4));
+        let second = queue.enqueue("analysis", Some("k2"), None, 5).unwrap();
+        assert!(queue.cancel(&second.id, 6));
+
+        let third = queue.enqueue("analysis", Some("k3"), None, 7).unwrap();
+        assert!(
+            queue.job(&first.id).is_none(),
+            "oldest terminal job evicted"
+        );
+        assert!(queue.job(&second.id).is_some());
+        assert!(queue.job(&third.id).is_some());
+        assert!(queue.job(&running.id).is_some(), "active jobs are kept");
+
+        let reused = queue.enqueue("analysis", Some("k1"), None, 8).unwrap();
+        assert_ne!(reused.id, first.id);
+        assert_eq!(reused.idempotency_key.as_deref(), Some("k1"));
+    }
+
+    #[test]
+    fn queue_stays_full_when_only_active_jobs_remain() {
+        let mut queue = JobQueue::with_limits(1, 2);
+        let running = queue.enqueue("analysis", None, None, 0).unwrap();
+        assert_eq!(queue.start_next(1).unwrap().id, running.id);
+        queue.enqueue("analysis", None, None, 2).unwrap();
+        let error = queue.enqueue("analysis", None, None, 3).unwrap_err();
+        assert!(error.to_string().contains("job queue is full"));
+        assert_eq!(queue.jobs().len(), 2);
+    }
+
+    #[test]
+    fn running_jobs_can_be_cancelled() {
+        let mut queue = JobQueue::new(1);
+        let job = queue.enqueue("analysis", None, None, 0).unwrap();
+        assert!(queue.start_next(1).is_some());
+        assert!(queue.cancel(&job.id, 2));
+        let stored = queue.job(&job.id).unwrap();
+        assert_eq!(stored.state, JobState::Cancelled);
+        assert_eq!(stored.finished_at, Some(2));
     }
 
     #[test]

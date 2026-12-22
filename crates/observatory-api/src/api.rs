@@ -171,6 +171,12 @@ impl From<ObservatoryError> for ApiError {
     }
 }
 
+struct AuditContext {
+    actor: Option<String>,
+    request_id: Option<String>,
+    timestamp: u64,
+}
+
 /// The API application.
 pub struct Api {
     observatory: Observatory,
@@ -275,19 +281,45 @@ impl Api {
 
     /// Generate a key and return its plaintext exactly once.
     pub fn generate_key(&self, role: Role, label: &str) -> CoreResult<String> {
-        let (plaintext, record) = {
+        self.generate_key_audited(
+            role,
+            label,
+            None,
+            None,
+            AuditContext {
+                actor: None,
+                request_id: None,
+                timestamp: 0,
+            },
+        )
+        .map(|(plaintext, _)| plaintext)
+    }
+
+    fn generate_key_audited(
+        &self,
+        role: Role,
+        label: &str,
+        scopes: Option<Vec<Permission>>,
+        expires_at: Option<u64>,
+        audit: AuditContext,
+    ) -> CoreResult<(String, ApiKeyRecord)> {
+        let result = {
             let mut keys = self.keys.write().expect("key store poisoned");
-            keys.generate(role, label, None)?
+            keys.generate_with_expiry(role, label, scopes, expires_at)
+        };
+        let (resource, outcome) = match &result {
+            Ok((_, record)) => (format!("key:{}", record.id), "success"),
+            Err(_) => ("key:unknown".to_string(), "failure"),
         };
         self.record_audit(
-            None,
+            audit.actor,
             "key.create",
-            &format!("key:{}", record.id),
-            "success",
-            None,
-            0,
+            &resource,
+            outcome,
+            audit.request_id,
+            audit.timestamp,
         );
-        Ok(plaintext)
+        result
     }
 
     /// Insert a pre-hashed key (fixtures/imports).
@@ -320,17 +352,28 @@ impl Api {
 
     /// Revoke a key.
     pub fn revoke_key(&self, id: &str) -> bool {
+        self.revoke_key_audited(
+            id,
+            AuditContext {
+                actor: None,
+                request_id: None,
+                timestamp: 0,
+            },
+        )
+    }
+
+    fn revoke_key_audited(&self, id: &str, audit: AuditContext) -> bool {
         let revoked = {
             let mut keys = self.keys.write().expect("key store poisoned");
             keys.revoke(id)
         };
         self.record_audit(
-            None,
+            audit.actor,
             "key.revoke",
             &format!("key:{id}"),
             if revoked { "success" } else { "failure" },
-            None,
-            0,
+            audit.request_id,
+            audit.timestamp,
         );
         revoked
     }
@@ -347,12 +390,31 @@ impl Api {
         grace_secs: Option<u64>,
         now_secs: u64,
     ) -> CoreResult<Option<(String, ApiKeyRecord)>> {
+        self.rotate_key_audited(
+            id,
+            grace_secs,
+            now_secs,
+            AuditContext {
+                actor: None,
+                request_id: None,
+                timestamp: now_secs,
+            },
+        )
+    }
+
+    fn rotate_key_audited(
+        &self,
+        id: &str,
+        grace_secs: Option<u64>,
+        now_secs: u64,
+        audit: AuditContext,
+    ) -> CoreResult<Option<(String, ApiKeyRecord)>> {
         let rotated = {
             let mut keys = self.keys.write().expect("key store poisoned");
             keys.rotate(id, grace_secs, now_secs)?
         };
         self.record_audit(
-            None,
+            audit.actor,
             "key.rotate",
             &format!("key:{id}"),
             if rotated.is_some() {
@@ -360,8 +422,8 @@ impl Api {
             } else {
                 "failure"
             },
-            None,
-            now_secs,
+            audit.request_id,
+            audit.timestamp,
         );
         Ok(rotated)
     }
@@ -410,9 +472,15 @@ impl Api {
         // starve cheap health checks for the same caller. Route/global limits
         // are checked first; a configured per-key limit is then checked in a
         // separate per-key window and its decision supplies the headers.
-        let route_key = format!("{rate_key}|{}", request.path);
-        let route_limit = self.config.rate_limit_for(&request.path);
-        let rate_limit_reason = if self.config.route_limit_for(&request.path).is_some() {
+        let normalized_route = normalize_route(&request.path);
+        let route_key = format!("{rate_key}|{normalized_route}");
+        let configured_route_limit = self.config.route_limit_for(&request.path).or_else(|| {
+            (normalized_route != "/api/v1/unknown")
+                .then(|| self.config.route_limit_for(normalized_route))
+                .flatten()
+        });
+        let route_limit = configured_route_limit.unwrap_or(self.config.rate_limit);
+        let rate_limit_reason = if configured_route_limit.is_some() {
             RateLimitReason::RouteLimit
         } else {
             RateLimitReason::DefaultLimit
@@ -530,6 +598,12 @@ impl Api {
             "X-RateLimit-Reset".to_string(),
             decision.reset_after_secs.to_string(),
         ));
+        if response.status == 429 {
+            response.headers.push((
+                "Retry-After".to_string(),
+                decision.reset_after_secs.max(1).to_string(),
+            ));
+        }
         response.headers.extend(self.cors_headers(request));
         self.apply_security_headers(&mut response);
         response
@@ -813,11 +887,19 @@ impl Api {
                         ));
                     }
                 }
-                let (plaintext, record) = {
-                    let mut keys = self.keys.write().expect("key store poisoned");
-                    keys.generate_with_expiry(role, &body.label, scopes, body.expires_at)
-                        .map_err(ApiError::from)?
-                };
+                let (plaintext, record) = self
+                    .generate_key_audited(
+                        role,
+                        &body.label,
+                        scopes,
+                        body.expires_at,
+                        AuditContext {
+                            actor: actor.clone(),
+                            request_id: Some(request_id.to_string()),
+                            timestamp: now_secs,
+                        },
+                    )
+                    .map_err(ApiError::from)?;
                 Ok(response(
                     201,
                     "api_key",
@@ -850,7 +932,16 @@ impl Api {
                 }
                 let body: RotateKeyRequest = parse_json(request)?;
                 let (plaintext, record) = self
-                    .rotate_key(id, body.grace_secs, now_secs)
+                    .rotate_key_audited(
+                        id,
+                        body.grace_secs,
+                        now_secs,
+                        AuditContext {
+                            actor: actor.clone(),
+                            request_id: Some(request_id.to_string()),
+                            timestamp: now_secs,
+                        },
+                    )
                     .map_err(ApiError::from)?
                     .ok_or_else(|| ApiError::not_found("unknown API key"))?;
                 Ok(response(
@@ -874,7 +965,14 @@ impl Api {
                 if id.is_empty() || id.contains('/') {
                     return Err(ApiError::not_found("unknown API key"));
                 }
-                if self.revoke_key(id) {
+                if self.revoke_key_audited(
+                    id,
+                    AuditContext {
+                        actor: actor.clone(),
+                        request_id: Some(request_id.to_string()),
+                        timestamp: now_secs,
+                    },
+                ) {
                     Ok(response(
                         200,
                         "api_key_revoked",
@@ -1249,7 +1347,13 @@ fn wants_json(request: &Request) -> bool {
 /// Map request paths to bounded route labels before they reach metrics.
 /// Dynamic resource identifiers and unknown paths are never exposed as labels.
 fn normalize_route(path: &str) -> &'static str {
-    match path {
+    let trimmed = path.trim_end_matches('/');
+    let lower = if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_ascii_lowercase()
+    };
+    match lower.as_str() {
         "/api/v1/health" => "/api/v1/health",
         "/api/v1/readiness" => "/api/v1/readiness",
         "/api/v1/version" => "/api/v1/version",
@@ -1680,13 +1784,109 @@ mod tests {
             ..PlatformConfig::default()
         };
         let api = Api::new(config);
-        assert_eq!(api.handle(&get("/api/v1/health"), "ip", 0).status, 200);
+        let first = api.handle(&get("/api/v1/health"), "ip", 0);
+        assert_eq!(first.status, 200);
+        assert!(header_value(&first, "Retry-After").is_none());
         let second = api.handle(&get("/api/v1/health"), "ip", 0);
         assert_eq!(second.status, 429);
         assert!(second
             .headers
             .iter()
             .any(|(name, value)| name == "X-RateLimit-Limit" && value == "1"));
+        assert_eq!(header_value(&second, "Retry-After"), Some("60"));
+    }
+
+    #[test]
+    fn rate_limit_windows_are_keyed_on_normalized_routes() {
+        let config = PlatformConfig {
+            require_auth: false,
+            rate_limit: observatory_platform::RateLimitConfig {
+                limit: 2,
+                window_secs: 60,
+            },
+            ..PlatformConfig::default()
+        };
+        let api = Api::new(config);
+        assert_eq!(api.handle(&get("/api/v1/x1"), "ip", 0).status, 404);
+        assert_eq!(api.handle(&get("/api/v1/x2"), "ip", 0).status, 404);
+        assert_eq!(api.handle(&get("/api/v1/x3"), "ip", 0).status, 429);
+
+        let config = PlatformConfig {
+            require_auth: false,
+            rate_limit: observatory_platform::RateLimitConfig {
+                limit: 1,
+                window_secs: 60,
+            },
+            ..PlatformConfig::default()
+        };
+        let api = Api::new(config);
+        assert_eq!(api.handle(&get("/api/v1/health"), "ip", 0).status, 200);
+        assert_eq!(api.handle(&get("/api/v1/health/"), "ip", 0).status, 429);
+        assert_eq!(api.handle(&get("/API/V1/HEALTH"), "ip", 0).status, 429);
+
+        let api = Api::new(PlatformConfig {
+            require_auth: false,
+            rate_limit: observatory_platform::RateLimitConfig {
+                limit: 1,
+                window_secs: 60,
+            },
+            ..PlatformConfig::default()
+        });
+        assert_eq!(
+            api.handle(&get("/api/v1/health"), "a-honest", 0).status,
+            200
+        );
+        for index in 0..(observatory_platform::ratelimit::MAX_RATE_LIMIT_WINDOWS + 50) {
+            let response = api.handle(&get(&format!("/api/v1/unknown-{index}")), "z-flood", 0);
+            assert!(response.status == 404 || response.status == 429);
+        }
+        assert_eq!(
+            api.handle(&get("/api/v1/health"), "a-honest", 0).status,
+            429,
+            "unknown-path flooding must not evict honest windows"
+        );
+    }
+
+    #[test]
+    fn configured_key_limits_are_enforced() {
+        let api = Api::new(PlatformConfig {
+            rate_limit: observatory_platform::RateLimitConfig {
+                limit: 100,
+                window_secs: 60,
+            },
+            ..PlatformConfig::default()
+        });
+        let key = api.generate_key(Role::Admin, "limited").unwrap();
+        let key_id = key.split('_').nth(1).unwrap().to_string();
+        let mut config = PlatformConfig {
+            rate_limit: observatory_platform::RateLimitConfig {
+                limit: 100,
+                window_secs: 60,
+            },
+            ..PlatformConfig::default()
+        };
+        config.key_limits.insert(
+            key_id,
+            observatory_platform::RateLimitConfig {
+                limit: 1,
+                window_secs: 60,
+            },
+        );
+        let api = Api::with_key_store(config, {
+            let mut store = observatory_platform::ApiKeyStore::new();
+            store
+                .insert_plaintext(&key, Role::Admin, "limited")
+                .unwrap();
+            Box::new(store)
+        });
+        assert_eq!(
+            api.handle(&with_key(get("/api/v1/me"), &key), "ip", 0)
+                .status,
+            200
+        );
+        let limited = api.handle(&with_key(get("/api/v1/me"), &key), "ip", 0);
+        assert_eq!(limited.status, 429);
+        assert_eq!(header_value(&limited, "Retry-After"), Some("60"));
     }
 
     #[test]
@@ -2332,6 +2532,62 @@ mod tests {
                 .status,
             200
         );
+
+        let admin_id = admin.split('_').nth(1).unwrap().to_string();
+        let before = api.audit_events().len();
+        let create = with_key(
+            post(
+                "/api/v1/keys",
+                serde_json::json!({ "label": "ops", "role": "developer" }),
+            ),
+            &admin,
+        );
+        let created = api.handle(&create, "ip", 100);
+        assert_eq!(created.status, 201);
+        let created_body: Value = serde_json::from_slice(&created.body).unwrap();
+        let created_id = created_body["data"]["id"].as_str().unwrap().to_string();
+        let created_plaintext = created_body["data"]["plaintext"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let rotate = with_key(
+            post(
+                &format!("/api/v1/keys/{created_id}/rotate"),
+                serde_json::json!({}),
+            ),
+            &admin,
+        );
+        let rotated = api.handle(&rotate, "ip", 101);
+        assert_eq!(rotated.status, 201);
+        let rotated_body: Value = serde_json::from_slice(&rotated.body).unwrap();
+        let rotated_id = rotated_body["data"]["id"].as_str().unwrap().to_string();
+        let mut revoke = get_request(&format!("/api/v1/keys/{rotated_id}"));
+        revoke.method = "DELETE".to_string();
+        assert_eq!(api.handle(&with_key(revoke, &admin), "ip", 102).status, 200);
+
+        let events = api.audit_events();
+        let key_events: Vec<_> = events[before..].iter().collect();
+        assert_eq!(key_events.len(), 3);
+        for (event, action) in key_events
+            .iter()
+            .zip(["key.create", "key.rotate", "key.revoke"])
+        {
+            assert_eq!(event.action, action);
+            assert_eq!(event.actor.as_deref(), Some(admin_id.as_str()));
+            assert!(event.timestamp > 0, "timestamps must be real");
+            assert!(event
+                .request_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("req-")));
+            assert!(!event.resource.contains(&created_plaintext));
+            assert!(!event.resource.contains("sco_"));
+        }
+        let audit_events = api.handle(&with_key(get("/api/v1/audit/events"), &admin), "ip", 103);
+        let body = String::from_utf8_lossy(&audit_events.body);
+        assert!(body.contains("key.create"));
+        assert!(body.contains(&admin_id));
+        assert!(!body.contains(&created_plaintext));
+        assert!(!body.contains("sco_"));
     }
 
     fn maintainer_api() -> (Api, String) {

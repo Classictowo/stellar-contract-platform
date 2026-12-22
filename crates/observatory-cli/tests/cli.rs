@@ -2094,6 +2094,159 @@ fn config_show_reports_defaults_without_a_config_file() {
 }
 
 #[test]
+fn config_show_reports_key_limits_and_key_store_path() {
+    let file = write_temp(
+        b"api:\n  key_limits:\n    abcdef:\n      limit: 5\n      window_secs: 60\n  key_store_path: state/keys.json\n",
+        ".yml",
+    );
+    let path = file.path().to_str().unwrap();
+    binary()
+        .args(["config", "show", "--config", path])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("api.key_limits[abcdef]: 5/60s"))
+        .stdout(predicate::str::contains(
+            "api.key_store_path: state/keys.json",
+        ));
+    binary()
+        .args(["config", "show", "--config", path, "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"key_limits\""))
+        .stdout(predicate::str::contains("state/keys.json"));
+}
+
+struct ApiServer {
+    child: std::process::Child,
+}
+
+impl Drop for ApiServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[allow(clippy::zombie_processes)] // ApiServer::drop waits on the success path.
+fn spawn_api_server(config: &str, extra_args: &[&str]) -> (ApiServer, String) {
+    let mut command =
+        std::process::Command::new(assert_cmd::cargo::cargo_bin!("stellar-contract-platform"));
+    command
+        .arg("api")
+        .arg("serve")
+        .arg("--config")
+        .arg(config)
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    for arg in extra_args {
+        command.arg(arg);
+    }
+    let mut child = command.spawn().expect("spawn api server");
+    let mut reader = std::io::BufReader::new(child.stderr.take().expect("piped stderr"));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = std::io::BufRead::read_line(&mut reader, &mut line).expect("read stderr");
+        if read == 0 {
+            let status = child.wait().expect("wait for child");
+            panic!("api server exited early: {status}");
+        }
+        if let Some(addr) = line
+            .trim()
+            .strip_prefix("stellar-contract-platform API listening on http://")
+        {
+            return (ApiServer { child }, addr.to_string());
+        }
+    }
+}
+
+fn http_request(addr: &str, request: &str) -> String {
+    use std::io::Read;
+    let mut stream = std::net::TcpStream::connect(addr).expect("connect api");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).expect("write request");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("read response");
+    response
+}
+
+#[test]
+fn api_serve_enforces_configured_key_limits() {
+    let file = write_temp(
+        b"api:\n  key_limits:\n    limited:\n      limit: 1\n      window_secs: 60\n",
+        ".yml",
+    );
+    let (_server, addr) = spawn_api_server(
+        file.path().to_str().unwrap(),
+        &["--key", "admin:sco_limited_secret1"],
+    );
+    let request = "GET /api/v1/me HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sco_limited_secret1\r\nConnection: close\r\n\r\n";
+    let first = http_request(&addr, request);
+    assert!(first.starts_with("HTTP/1.1 200 OK"), "{first}");
+    let second = http_request(&addr, request);
+    assert!(
+        second.starts_with("HTTP/1.1 429 Too Many Requests"),
+        "{second}"
+    );
+    assert!(second.contains("Retry-After: "), "{second}");
+}
+
+#[test]
+fn api_serve_persists_keys_across_restart_and_rejects_corrupt_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let store_path = directory.path().join("keys.json");
+    let config_path = directory.path().join("observatory.yml");
+    let store_for_yaml = store_path.to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        &config_path,
+        format!("api:\n  key_store_path: {store_for_yaml}\n"),
+    )
+    .unwrap();
+    let config_str = config_path.to_str().unwrap();
+
+    let created_plaintext = {
+        let (_server, addr) = spawn_api_server(config_str, &["--key", "admin:sco_admin_seed"]);
+        let body = r#"{"label":"persisted","role":"viewer"}"#;
+        let request = format!(
+            "POST /api/v1/keys HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sco_admin_seed\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let response = http_request(&addr, &request);
+        assert!(response.starts_with("HTTP/1.1 201"), "{response}");
+        let body = response.split_once("\r\n\r\n").unwrap().1;
+        let document: Value = serde_json::from_str(body).unwrap();
+        document["data"]["plaintext"].as_str().unwrap().to_string()
+    };
+
+    let (_server, addr) = spawn_api_server(config_str, &["--key", "admin:sco_admin_seed"]);
+    let request = format!(
+        "GET /api/v1/me HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {created_plaintext}\r\nConnection: close\r\n\r\n"
+    );
+    let response = http_request(&addr, &request);
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    drop(_server);
+
+    std::fs::write(&store_path, "not json").unwrap();
+    binary()
+        .args([
+            "api",
+            "serve",
+            "--config",
+            config_str,
+            "--bind",
+            "127.0.0.1:0",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("invalid key store"));
+}
+
+#[test]
 fn api_serve_rejects_unknown_route_limit_keys() {
     let file = write_temp(
         b"api:\n  route_limits:\n    /api/v1/contracts/inspct:\n      limit: 1\n      window_secs: 60\n",

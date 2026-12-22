@@ -1295,11 +1295,12 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                     },
                 },
                 route_limits: project.route_limits(),
-                key_limits: std::collections::BTreeMap::new(),
+                key_limits: project.key_limits(),
                 cors: project.cors(),
                 webhook_store_path: project
                     .webhook_store_path()
                     .map(std::path::Path::to_path_buf),
+                key_store_path: project.key_store_path().map(std::path::Path::to_path_buf),
                 trusted_proxies: project.trusted_proxies(),
                 security_headers: project.security_headers(),
             };
@@ -1307,11 +1308,11 @@ fn run(cli: &Cli, format: OutputFormat, junit: bool) -> Result<ObservatoryExit> 
                 Some(path) => observatory_platform::WebhookStore::open(path)?,
                 None => observatory_platform::WebhookStore::new(),
             };
-            let api = observatory_api::Api::with_stores(
-                config,
-                Box::new(observatory_platform::ApiKeyStore::new()),
-                webhooks,
-            );
+            let key_store: Box<dyn observatory_platform::KeyStore> = match &config.key_store_path {
+                Some(path) => Box::new(observatory_platform::FileKeyStore::open(path)?),
+                None => Box::new(observatory_platform::ApiKeyStore::new()),
+            };
+            let api = observatory_api::Api::with_stores(config, key_store, webhooks);
             for spec in keys {
                 let (role, plaintext) = spec.split_once(':').ok_or_else(|| {
                     ObservatoryError::invalid(format!("--key must be ROLE:KEY, got `{spec}`"))
@@ -1940,6 +1941,16 @@ fn print_config(config: &observatory_platform::ResolvedConfig) {
             "api.route_limits[{path}]: {}/{}s",
             limit.limit, limit.window_secs
         );
+    }
+    for (id, limit) in &config.api.key_limits {
+        println!(
+            "api.key_limits[{id}]: {}/{}s",
+            limit.limit, limit.window_secs
+        );
+    }
+    match &config.api.key_store_path {
+        Some(path) => println!("api.key_store_path: {}", path.display()),
+        None => println!("api.key_store_path: <none>"),
     }
     if config.api.cors.allowed_origins.is_empty() {
         println!("api.cors.allowed_origins: <none>");
