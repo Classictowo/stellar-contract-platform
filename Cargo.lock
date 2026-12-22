@@ -1305,7 +1305,7 @@ dependencies = [
 name = "observatory-api"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "observatory-core",
  "observatory-output",
  "observatory-platform",
@@ -1371,7 +1371,7 @@ dependencies = [
 name = "observatory-client"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "observatory-api",
  "observatory-audit",
  "observatory-compat",
